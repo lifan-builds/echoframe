@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. EchoFrame; Section 7 attribution terms in ATTRIBUTION.md.
-"""EchoFrame command line: `echoframe ad-check | curate | export`.
+"""EchoFrame command line: `echoframe ad-check | curate | export | update`.
 
 `data/` and `private/` are read from and written to the current directory.
 """
@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 from importlib.metadata import version
 from typing import List, Optional
 
@@ -53,10 +54,67 @@ def export(argv: List[str]) -> int:
     return 0
 
 
+def update(argv: List[str]) -> int:
+    from echoframe.update import run_update
+
+    p = argparse.ArgumentParser(
+        prog="echoframe update",
+        description="Check for EchoFrame updates or upgrade to the latest release.",
+    )
+    p.add_argument("--check", action="store_true", help="Only check for updates without installing")
+    p.add_argument("--json", action="store_true", help="Print the full JSON report")
+    args = p.parse_args(argv)
+
+    report = run_update(check_only=args.check)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    elif args.check:
+        if not report["ok"]:
+            print(f"Update check failed: {report.get('error', 'unknown error')}", file=sys.stderr)
+        elif report.get("update_available"):
+            print(
+                f"Update available: echoframe v{report['current_version']} -> "
+                f"v{report['latest_version']} (install: {report['install_kind']})"
+            )
+            print(f"Upgrade: {report['upgrade_command']}")
+        else:
+            print(f"echoframe v{report['current_version']} is up to date.")
+    else:
+        if report.get("manual_action_required"):
+            print(report["message"])
+        elif report["ok"]:
+            ver = report.get("version") or report.get("current_version")
+            print(f"echoframe updated ({report['install_kind']}) — v{ver}")
+        else:
+            print(f"Update failed: {report.get('error', 'unknown error')}", file=sys.stderr)
+        for step in report.get("steps", []):
+            mark = "OK" if step.get("ok") else "FAILED"
+            print(f"  - {step['step']}: {mark}")
+    return 0 if report["ok"] else 1
+
+
+def _maybe_print_tty_update_notice() -> None:
+    if not sys.stderr.isatty():
+        return
+    from echoframe.update import get_update_status, is_update_check_disabled, mark_update_notified
+
+    if is_update_check_disabled():
+        return
+    upd = get_update_status(cached_only=True)
+    if upd.should_notify and upd.latest_version:
+        print(
+            f"Update available: echoframe v{upd.current_version} -> v{upd.latest_version} "
+            f"· {upd.upgrade_command}",
+            file=sys.stderr,
+        )
+        mark_update_notified(upd.latest_version)
+
+
 COMMANDS = {
     "ad-check": (ad_check, "Verify Echo Show Juno ad-beacon DNS sinkholing (zero API keys)"),
     "curate": (curate, "AI-curate a photo folder or USB iPhone into 16:10 slides (needs OPENAI_API_KEY)"),
     "export": (export, "Export curated slides as an Amazon Photos upload bundle for Echo Show"),
+    "update": (update, "Check for updates or upgrade EchoFrame to the latest release"),
 }
 
 
@@ -75,7 +133,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("command", choices=COMMANDS, metavar="command", help="one of: " + ", ".join(COMMANDS))
     p.add_argument("args", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     args = p.parse_args(argv)
-    return COMMANDS[args.command][0](args.args)
+
+    suppress_notice = (
+        args.command == "update"
+        or "--json" in args.args
+        or "-h" in args.args
+        or "--help" in args.args
+    )
+    bg_update_thread: Optional[threading.Thread] = None
+    if not suppress_notice and sys.stderr.isatty():
+        from echoframe.update import get_update_status, is_update_check_disabled
+
+        if not is_update_check_disabled():
+            bg_update_thread = threading.Thread(target=get_update_status, daemon=True)
+            bg_update_thread.start()
+
+    code = COMMANDS[args.command][0](args.args)
+    if not suppress_notice and sys.stderr.isatty():
+        if bg_update_thread is not None:
+            bg_update_thread.join(timeout=0.05)
+        _maybe_print_tty_update_notice()
+    return code
 
 
 if __name__ == "__main__":
