@@ -42,7 +42,6 @@ from echoframe.export_amazon_photos import (  # noqa: E402
     export_amazon_photos_bundle,
 )
 from echoframe.extract_iphone_album import (  # noqa: E402
-    CURATOR_REPO,
     DEFAULT_CATALOG,
     DEFAULT_GATEWAY,
     DEFAULT_OUT_DIR,

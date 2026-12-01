@@ -17,7 +17,6 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import functools
-import hashlib
 import io
 import json
 import os
@@ -629,7 +628,7 @@ def deploy_to_tv(tv_ip: str, stage_dir: Path, install_ipk: bool = True, restart_
         steps.append("killall -9 com.webos.app.inputcommon 2>/dev/null || true")
 
     steps.extend([
-        f"df -h /media | tail -n 1",
+        "df -h /media | tail -n 1",
         f"ls {TV_BASE_DIR}/slides | wc -l",
         "mount | grep -E 'screensaver|inputcommon' || true",
     ])
