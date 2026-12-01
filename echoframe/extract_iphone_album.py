@@ -8,12 +8,12 @@ Pipeline stages:
 2. Run an OpenAI Vision Ambient Frame Pass (`store: false`, `detail: low`), checkpointing
    every 50 items to `data/ambient_vision_cache.json`.
 3. Apply strict kitchen/living-room safety gates and keep every temporally diverse winner
-   above the frame-score bar across 6 channels (`featured`, `family_felix`, `travel_outdoors`,
+   above the frame-score bar across 6 channels (`featured`, `family`, `travel_outdoors`,
    `food_gatherings`, `scenic_art`, `pets`).
 4. Export crisp sRGB JPEGs (`full_2048` from `usb_originals/` or live `USBCameraBridge` IPC,
    gracefully falling back to enhanced `thumb_640` thumbnails with `--upgrade-originals`
    support whenever the iPhone is reconnected).
-5. Pair harmonious portrait winners into pre-rendered `1600x960` (16:10) museum-matte
+5. Pair harmonious portrait winners into pre-rendered `1920x1200` (16:10) museum-matte
    side-by-side diptych slides (`data/album/diptychs/`) using `focal_xy` subject framing.
 6. Compute `text-embedding-3-large` semantic vectors (`data/album/album_embeddings.npz`)
    for instant natural-language playlist creation on any device.
@@ -27,12 +27,13 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timezone
 import hashlib
+from itertools import combinations
 import json
-import math
 import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -86,6 +87,9 @@ VALID_PALETTES = (
     "soft_neutral",
     "vibrant",
 )
+
+EMBEDDING_MODEL = "text-embedding-3-large"
+EMBEDDING_DIMENSIONS = 3072
 
 UNSAFE_TEXT_PATTERN = re.compile(
     r"\b("
@@ -193,6 +197,59 @@ def compute_dhash_hex(im: Image.Image) -> str:
     return f"{bits:016x}"
 
 
+def probe_image_dimensions(src_path: Path) -> Tuple[int, int]:
+    try:
+        with Image.open(src_path) as im:
+            return ImageOps.exif_transpose(im).size
+    except OSError:
+        probe = subprocess.run(
+            ["sips", "-g", "pixelWidth", "-g", "pixelHeight", "-g", "orientation", str(src_path)],
+            capture_output=True, text=True, check=True, timeout=30,
+        )
+        props = dict(re.findall(r"^\s*(pixelWidth|pixelHeight|orientation): (\S+)", probe.stdout, re.MULTILINE))
+        w, h = int(props["pixelWidth"]), int(props["pixelHeight"])
+        orientation = props["orientation"]
+        if orientation == "<nil>":
+            # sips can omit the HEIF orientation property while preserving it in JPEG EXIF.
+            with tempfile.TemporaryDirectory() as tmp:
+                preview = Path(tmp) / "orientation.jpg"
+                subprocess.run(
+                    ["sips", "-s", "format", "jpeg", "-z", "1", "1", str(src_path), "--out", str(preview)],
+                    capture_output=True, check=True, timeout=30,
+                )
+                with Image.open(preview) as im:
+                    orientation = str(im.getexif().get(274, 1))
+        return (h, w) if orientation in {"5", "6", "7", "8"} else (w, h)
+
+
+def compute_sharpness_p99(img_path: Path) -> float:
+    with Image.open(img_path) as source:
+        im = ImageOps.exif_transpose(source).convert("L")
+        w, h = im.size
+        if max(w, h) > 1024:
+            scale = 1024.0 / max(w, h)
+            im = im.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.Resampling.BILINEAR)
+        g = np.asarray(im, dtype=np.float32)
+    lap = -4 * g[1:-1, 1:-1] + g[:-2, 1:-1] + g[2:, 1:-1] + g[1:-1, :-2] + g[1:-1, 2:]
+    bh, bw = lap.shape[0] // 32, lap.shape[1] // 32
+    if not bh or not bw:
+        return float(np.var(lap))
+    blocks = lap[:bh * 32, :bw * 32].reshape(bh, 32, bw, 32)
+    return round(float(np.percentile(blocks.var(axis=(1, 3)).ravel(), 99)), 2)
+
+
+def passes_technical_quality(orig_w: int, orig_h: int, orig_bytes: int, sharpness_p99: float) -> Tuple[bool, str]:
+    if max(orig_w, orig_h) < 1280 or min(orig_w, orig_h) < 720:
+        return False, "low_res"
+    if not 0.50 <= orig_w / float(max(1, orig_h)) <= 2.45:
+        return False, "extreme_aspect"
+    if orig_bytes < 75_000:
+        return False, "heavy_compression"
+    if sharpness_p99 < 95.0:
+        return False, "blurry"
+    return True, ""
+
+
 def scan_photo_folder(source_dir: Path, thumbs_dir: Path) -> List[Dict[str, Any]]:
     """Ingest a plain folder of iPhone/camera photos into catalog records with 640px thumbs & dHash."""
     thumbs_dir.mkdir(parents=True, exist_ok=True)
@@ -218,8 +275,8 @@ def scan_photo_folder(source_dir: Path, thumbs_dir: Path) -> List[Dict[str, Any]
             created_iso = None
         if not created_iso:
             created_iso = datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc).isoformat()
+        w, h = probe_image_dimensions(p)
         with Image.open(thumb_path) as tim:
-            w, h = tim.size
             dh = compute_dhash_hex(tim)
         items.append(
             {
@@ -230,6 +287,10 @@ def scan_photo_folder(source_dir: Path, thumbs_dir: Path) -> List[Dict[str, Any]
                 "width": w,
                 "height": h,
                 "aspect_ratio": round(w / float(max(1, h)), 4),
+                "orig_width": w,
+                "orig_height": h,
+                "orig_bytes": p.stat().st_size,
+                "sharpness_p99": compute_sharpness_p99(thumb_path),
                 "source_path": str(p.resolve()),
                 "thumb_path": str(thumb_path),
                 "dhash_hex": dh,
@@ -247,6 +308,10 @@ def hamming_hex(a: str, b: str) -> int:
         return (int(a, 16) ^ int(b, 16)).bit_count()
     except ValueError:
         return 64
+
+
+class NoEmbeddingAccounts(RuntimeError):
+    """The local gateway has no eligible Platform API account for embeddings."""
 
 
 class LocalGateway:
@@ -285,8 +350,15 @@ class LocalGateway:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
-                detail = exc.read().decode("utf-8", "ignore")[:320]
-                last_err = RuntimeError(f"HTTP {exc.code} on {path}: {detail}")
+                detail = exc.read().decode("utf-8", "ignore")
+                last_err = RuntimeError(f"HTTP {exc.code} on {path}: {detail[:320]}")
+                if path == "/embeddings" and exc.code == 503:
+                    try:
+                        error_code = json.loads(detail)["error"]["code"]
+                    except (ValueError, KeyError, TypeError):
+                        error_code = None
+                    if error_code == "no_api_key_accounts":
+                        raise NoEmbeddingAccounts(detail) from exc
                 if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < retries:
                     time.sleep(1.4 * (attempt + 1))
                     continue
@@ -354,10 +426,10 @@ class LocalGateway:
         }
         return parsed
 
-    def embed_texts(self, texts: List[str], model: str = "text-embedding-3-large", batch_size: int = 64) -> np.ndarray:
+    def embed_texts(self, texts: List[str], model: str = EMBEDDING_MODEL, batch_size: int = 64) -> np.ndarray:
         if not texts:
-            return np.zeros((0, 1), dtype=np.float32)
-        all_vecs: List[List[float]] = []
+            return np.empty((0, EMBEDDING_DIMENSIONS), dtype=np.float32)
+        all_vecs = []
         for start in range(0, len(texts), batch_size):
             chunk = texts[start : start + batch_size]
             resp = self.post_json("/embeddings", {"model": model, "input": chunk})
@@ -367,8 +439,7 @@ class LocalGateway:
                 self.usage_stats["embedding_inputs"] += len(chunk)
                 self.usage_stats["embedding_tokens"] += int(usage.get("total_tokens") or usage.get("prompt_tokens") or 0)
             rows = sorted(resp["data"], key=lambda r: r["index"])
-            for row in rows:
-                all_vecs.append(row["embedding"])
+            all_vecs.extend(row["embedding"] for row in rows)
         arr = np.asarray(all_vecs, dtype=np.float32)
         norms = np.linalg.norm(arr, axis=1, keepdims=True)
         norms = np.where(norms == 0, 1.0, norms)
@@ -608,7 +679,15 @@ def select_curated_winners(
         if not vis or not vis.get("ambient_safe"):
             continue
         year = (item.get("creation_date") or "")[:4] or "unknown"
-        min_score = 6.8 if year in ("2019", "2020", "2021", "2022") else 7.2
+        if item.get("orig_width") is not None and item.get("sharpness_p99") is not None:
+            if not passes_technical_quality(
+                item["orig_width"], item["orig_height"], item.get("orig_bytes", 100_000), item["sharpness_p99"]
+            )[0]:
+                continue
+        if (year.isdigit() and int(year) <= 2017) or item.get("allow_soft_archive"):
+            min_score = 7.3
+        else:
+            min_score = 7.2 if item.get("is_favorite") else 7.5
         if vis["frame_score"] < min_score:
             continue
 
@@ -645,8 +724,8 @@ def select_curated_winners(
             day_key = two_hour_slot
 
         fscore = cand["_vision"]["frame_score"]
-        max_per_2h = 4 if (cand.get("is_favorite") and fscore >= 9.2) else 3
-        max_per_day = 7 if (cand.get("is_favorite") and fscore >= 9.0) else 5
+        max_per_2h = 8 if fscore >= 8.7 else 3
+        max_per_day = 14 if fscore >= 8.7 else 5
 
         if event_counts[two_hour_slot] >= max_per_2h:
             continue
@@ -654,7 +733,7 @@ def select_curated_winners(
             continue
 
         dh = cand.get("dhash_hex") or ""
-        if dh and any(hamming_hex(dh, prev) <= 6 for prev in kept_dhashes[-80:]):
+        if dh and any(hamming_hex(dh, prev) <= 7 for prev in kept_dhashes):
             continue
 
         event_counts[two_hour_slot] += 1
@@ -821,11 +900,19 @@ def find_existing_original(local_id: str, search_dirs: List[Path]) -> Optional[P
     return None
 
 
+def resolution_tier(w: int, h: int) -> str:
+    if max(w, h) >= 1280 and min(w, h) >= 720:
+        return "full_2048"
+    return "sub_hd" if max(w, h) > 640 else "thumb_640"
+
+
 def transcode_to_srgb_jpeg(src_path: Path, dst_path: Path, max_dim: int = 2048, enhance_thumb: bool = False) -> Tuple[int, int]:
     """Convert HEIC/JPG to crisp EXIF-oriented sRGB JPEG."""
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     if src_path.suffix.lower() in (".heic", ".heif") or max_dim >= 1200 and not enhance_thumb:
-        cmd = ["sips", "-s", "format", "jpeg", "-s", "formatOptions", "92", "-Z", str(max_dim)]
+        cmd = ["sips", "-s", "format", "jpeg", "-s", "formatOptions", "92"]
+        if max(probe_image_dimensions(src_path)) > max_dim:
+            cmd.extend(["-Z", str(max_dim)])
         if os.path.exists(SRGB_PROFILE):
             cmd.extend(["--matchTo", SRGB_PROFILE])
         cmd.extend([str(src_path), "--out", str(dst_path)])
@@ -939,6 +1026,10 @@ def compose_gallery_matte(
     return Image.alpha_composite(canvas_rgba, overlay).convert("RGB")
 
 
+DEFAULT_DIPTYCH_SIZE = (1920, 1200)
+PORTRAIT_MAX_ASPECT = 0.96
+
+
 def render_diptych_jpeg(
     left_path: Path,
     right_path: Path,
@@ -947,9 +1038,9 @@ def render_diptych_jpeg(
     left_rgb: List[int],
     right_rgb: List[int],
     out_path: Path,
-    canvas_size: Tuple[int, int] = (1600, 960),
+    canvas_size: Tuple[int, int] = DEFAULT_DIPTYCH_SIZE,
 ) -> Tuple[int, int]:
-    """Render a crisp 1600x960 (16:10) side-by-side portrait diptych on a #0b0e13 gallery matte."""
+    """Render a crisp 1920x1200 (16:10) side-by-side portrait diptych on a #0b0e13 gallery matte."""
     cw, ch = canvas_size
     avg_accent = (np.array(left_rgb, dtype=np.float32) + np.array(right_rgb, dtype=np.float32)) * 0.5
 
@@ -961,9 +1052,11 @@ def render_diptych_jpeg(
         ar_r = im_r.width / float(im_r.height)
         mean_ar = (ar_l + ar_r) * 0.5
 
-        card_h = ch - 96  # 864px tall (48px top/bottom margin)
-        gutter = 28
-        max_card_w = (cw - 152 - gutter) // 2  # 710px max width per portrait
+        margin_y = int(round(ch * (96.0 / 960.0)))
+        gutter = int(round(cw * (28.0 / 1600.0)))
+        side_margin = int(round(cw * (152.0 / 1600.0)))
+        card_h = ch - margin_y
+        max_card_w = (cw - side_margin - gutter) // 2
 
         # Preserve natural portrait proportions if both are tall 9:16 shots so zero faces clip
         ideal_w = int(round(card_h * min(max(mean_ar, 0.64), 0.822)))
@@ -992,7 +1085,7 @@ def render_diptych_jpeg(
 
 def pair_portrait_diptychs(single_records: List[Dict[str, Any]]) -> List[Tuple[Dict[str, Any], Dict[str, Any], float]]:
     """Pair harmonious portrait winners into museum-grade side-by-side diptychs."""
-    portraits = [r for r in single_records if r["aspect_ratio"] < 0.92]
+    portraits = [r for r in single_records if r["aspect_ratio"] < PORTRAIT_MAX_ASPECT]
     if len(portraits) < 2:
         return []
 
@@ -1003,78 +1096,104 @@ def pair_portrait_diptychs(single_records: List[Dict[str, Any]]) -> List[Tuple[D
         ("soft_neutral", "alpine_cool"),
         ("lush_green", "alpine_cool"),
         ("alpine_cool", "lush_green"),
+        ("lush_green", "soft_neutral"),
+        ("soft_neutral", "lush_green"),
         ("warm_gold", "vibrant"),
         ("vibrant", "warm_gold"),
     }
 
-    scored_edges: List[Tuple[float, int, int]] = []
-    for i in range(len(portraits)):
-        a = portraits[i]
-        dt_a = parse_iso_dt(a.get("creation_date"))
-        rgb_a = np.array(a["accent_rgb"], dtype=np.float32)
-        ch_a = set(a["channels"]) - {"featured"}
+    dates = [parse_iso_dt(r.get("creation_date")) for r in portraits]
+    years = []
+    for r, dt in zip(portraits, dates):
+        year = str(r.get("year") or (dt.year if dt else ""))
+        years.append(int(year) if len(year) == 4 and year.isdigit() else None)
+    subjects = [bool(r.get("is_subject")) for r in portraits]
+    channels = [set(r["channels"]) - {"featured"} for r in portraits]
+    colors = np.array([r["accent_rgb"] for r in portraits], dtype=np.float32)
+
+    temporal, thematic, completion = {}, {}, {}
+    for i, a in enumerate(portraits):
         for j in range(i + 1, len(portraits)):
             b = portraits[j]
-            # Avoid near-duplicate frames side by side
-            if hamming_hex(a.get("dhash_hex", ""), b.get("dhash_hex", "")) < 12:
+            ar_diff = abs(a["aspect_ratio"] - b["aspect_ratio"])
+            if ar_diff > 0.28:
                 continue
-            if a["display_caption"].lower() == b["display_caption"].lower():
+            dh_a, dh_b = a.get("dhash_hex"), b.get("dhash_hex")
+            dh_dist = hamming_hex(dh_a, dh_b) if dh_a and dh_b else 64
+            if dh_dist < 11:
                 continue
-            if abs(a["aspect_ratio"] - b["aspect_ratio"]) > 0.16:
-                continue
-            if a.get("is_subject", False) != b.get("is_subject", False):
-                continue
-            dt_b = parse_iso_dt(b.get("creation_date"))
-            if dt_a and dt_b:
-                sec_apart = abs((dt_a - dt_b).total_seconds())
-                # Require at least 20 minutes separation so two shots of the exact same pose aren't paired side-by-side
-                if sec_apart < 1200:
-                    continue
-                if abs((dt_a - dt_b).days) > 180:
-                    continue
 
-            affinity = 0.0
-            if dt_a and dt_b:
-                hours_apart = abs((dt_a - dt_b).total_seconds()) / 3600.0
-                if hours_apart <= 18:
-                    affinity += 4.2
-                elif hours_apart <= 96:
-                    affinity += 2.6
-                elif dt_a.year == dt_b.year and dt_a.month == dt_b.month:
-                    affinity += 1.1
-
-            if a["visual_theme"] == b["visual_theme"]:
-                affinity += 3.2
-            shared_ch = ch_a & (set(b["channels"]) - {"featured"})
-            if shared_ch:
-                affinity += 1.8
-
-            pal_a, pal_b = a["color_palette"], b["color_palette"]
-            if pal_a == pal_b:
-                affinity += 2.0
-            elif (pal_a, pal_b) in compatible_palettes:
-                affinity += 1.1
-            else:
-                affinity -= 1.2
-
-            rgb_dist = float(np.linalg.norm(rgb_a - np.array(b["accent_rgb"], dtype=np.float32)))
-            affinity += max(0.0, 1.5 - rgb_dist / 85.0)
-
+            same_subject = subjects[i] == subjects[j]
+            same_theme = a["visual_theme"] == b["visual_theme"]
+            shared_ch = channels[i] & channels[j]
+            palettes = a["color_palette"], b["color_palette"]
+            pal_score = 2.0 if palettes[0] == palettes[1] else (1.1 if palettes in compatible_palettes else -1.2)
+            rgb_bonus = max(0.0, 1.5 - float(np.linalg.norm(colors[i] - colors[j])) / 85.0)
+            qual_bonus = (a["frame_score"] + b["frame_score"]) * 0.18
             if a["resolution_tier"] == b["resolution_tier"]:
-                affinity += 0.5
+                qual_bonus += 0.5
+            visual = 3.2 * same_theme + 1.8 * bool(shared_ch) + pal_score + rgb_bonus + qual_bonus
 
-            affinity += (a["frame_score"] + b["frame_score"]) * 0.18
+            yr_a, yr_b = years[i], years[j]
+            if yr_a is not None and yr_b is not None:
+                yr_pen = min(2.2, abs(yr_a - yr_b) * 0.35)
+            else:
+                yr_pen = 0.8 if yr_a != yr_b else 0.0
+            score = visual - yr_pen
+            completion[i, j] = score if same_subject else score - 1.5
+            if same_subject and ar_diff <= 0.24 and (shared_ch or same_theme) and pal_score >= 0 and score >= 4.2:
+                thematic[i, j] = score
+
+            dt_a, dt_b = dates[i], dates[j]
+            if not (dt_a and dt_b and same_subject and ar_diff <= 0.22):
+                continue
+            sec_apart = abs((dt_a - dt_b).total_seconds())
+            if sec_apart > 180 * 86400 or (sec_apart < 1200 and dh_dist < 14):
+                continue
+            if sec_apart < 180 and a["display_caption"].lower() == b["display_caption"].lower():
+                continue
+            affinity = visual
+            if sec_apart <= 18 * 3600:
+                affinity += 4.2
+            elif sec_apart <= 96 * 3600:
+                affinity += 2.6
+            elif (dt_a.year, dt_a.month) == (dt_b.year, dt_b.month):
+                affinity += 1.1
             if affinity >= 5.2:
-                scored_edges.append((affinity, i, j))
+                temporal[i, j] = affinity
 
-    scored_edges.sort(key=lambda t: -t[0])
     used: Set[int] = set()
-    pairs: List[Tuple[Dict[str, Any], Dict[str, Any], float]] = []
-    for score, i, j in scored_edges:
-        if i in used or j in used:
-            continue
-        used.add(i)
-        used.add(j)
+    matches = []
+    for tier in (temporal, thematic, completion):
+        for (i, j), score in sorted(tier.items(), key=lambda edge: -edge[1]):
+            if i not in used and j not in used:
+                matches.append((i, j, score))
+                used.update((i, j))
+
+    def augment(i: int, j: int) -> bool:
+        for k in reversed(range(len(matches))):
+            u, v, _ = matches[k]
+            for x, y in ((u, v), (v, u)):
+                ix = (min(i, x), max(i, x))
+                jy = (min(j, y), max(j, y))
+                if ix in completion and jy in completion:
+                    matches[k] = (*ix, completion[ix])
+                    matches.append((*jy, completion[jy]))
+                    return True
+        return False
+
+    remaining = [i for i in range(len(portraits)) if i not in used]
+    while len(remaining) >= 2:
+        for i, j in combinations(remaining, 2):
+            if augment(i, j):
+                remaining.remove(i)
+                remaining.remove(j)
+                break
+        else:
+            break
+
+    pairs = []
+    for i, j, score in matches:
         left, right = portraits[i], portraits[j]
         if (left.get("creation_date") or "") > (right.get("creation_date") or ""):
             left, right = right, left
@@ -1107,6 +1226,42 @@ def build_slide_embedding_doc(slide: Dict[str, Any]) -> str:
         ]
         if part
     )
+
+
+def write_slide_vectors(path: Path, slide_ids: List[str], by_id: dict) -> int:
+    indexed = [sid for sid in slide_ids if sid in by_id]
+    matrix = (
+        np.stack([by_id[sid] for sid in indexed])
+        if indexed else np.empty((0, EMBEDDING_DIMENSIONS), dtype=np.float32)
+    )
+    tmp = path.with_suffix(".tmp.npz")
+    np.savez_compressed(tmp, ids=np.array(indexed, dtype=str), vectors=matrix)
+    tmp.replace(path)
+    return len(indexed)
+
+
+def index_album_slides(gateway: LocalGateway, out_dir: Path, slides: List[Dict[str, Any]]) -> int:
+    path = out_dir / "album_embeddings.npz"
+    manifest_path = out_dir / "manifest.json"
+    docs = {s["id"]: build_slide_embedding_doc(s) for s in slides}
+    vectors = {}
+    if path.exists() and manifest_path.exists():
+        previous = json.loads(manifest_path.read_text())["slides"]
+        reusable = {s["id"] for s in previous if docs.get(s["id"]) == build_slide_embedding_doc(s)}
+        with np.load(path, allow_pickle=False) as index:
+            for sid, vec in zip(index["ids"].tolist(), index["vectors"], strict=True):
+                if sid in reusable:
+                    vectors[sid] = vec
+    pending = [sid for sid in docs if sid not in vectors]
+    for start in range(0, len(pending), 64):
+        batch = pending[start : start + 64]
+        try:
+            fresh = gateway.embed_texts([docs[sid] for sid in batch])
+        except NoEmbeddingAccounts:
+            print(f"[embeddings] Deferred {len(docs) - len(vectors)} slides: no eligible API account.", flush=True)
+            break
+        vectors.update(zip(batch, fresh, strict=True))
+    return write_slide_vectors(path, list(docs), vectors)
 
 
 def interleave_slides_for_frame(slides: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1142,6 +1297,74 @@ def interleave_slides_for_frame(slides: List[Dict[str, Any]]) -> List[Dict[str, 
     return result
 
 
+def diptych_resolution_tier(left: Dict[str, Any], right: Dict[str, Any]) -> str:
+    tiers = {left.get("resolution_tier"), right.get("resolution_tier")}
+    if tiers == {"full_2048"}:
+        return "full_2048"
+    if "full_2048" in tiers:
+        return "mixed_2048"
+    return "sub_hd" if "sub_hd" in tiers else "thumb_640"
+
+
+def build_diptych_slide_record(
+    did: str, dfname: str, left: Dict[str, Any], right: Dict[str, Any],
+    pair_affinity: float, dw: int, dh: int,
+) -> Dict[str, Any]:
+    merged_channels = list(dict.fromkeys(left["channels"] + right["channels"]))
+    avg_fscore = round((left["frame_score"] + right["frame_score"]) / 2.0, 2)
+    if avg_fscore >= 8.5 and "featured" not in merged_channels:
+        merged_channels.insert(0, "featured")
+    elif avg_fscore < 8.5:
+        merged_channels = [c for c in merged_channels if c != "featured"]
+    merged_channels.append("diptychs")
+
+    avg_rgb = [
+        int(round((left["accent_rgb"][k] + right["accent_rgb"][k]) / 2.0))
+        for k in range(3)
+    ]
+
+    dip_date = " · ".join(dict.fromkeys(label for label in (left.get("date_label"), right.get("date_label")) if label))
+
+    primary = left if left["frame_score"] >= right["frame_score"] else right
+    secondary = right if primary is left else left
+    if left["visual_theme"] == right["visual_theme"] or (left["creation_date"] or "")[:10] == (right["creation_date"] or "")[:10]:
+        dip_caption = primary["display_caption"]
+    else:
+        dip_caption = f"{left['display_caption']} · {right['display_caption']}"
+        if len(dip_caption) > 64:
+            dip_caption = primary["display_caption"]
+
+    return {
+        "id": did,
+        "kind": "diptych",
+        "in_default_frame": True,
+        "member_ids": [left["id"], right["id"]],
+        "src": f"/diptychs/{dfname}",
+        "rel_path": f"diptychs/{dfname}",
+        "width": dw,
+        "height": dh,
+        "aspect_ratio": round(dw / float(dh), 4),
+        "orientation": "landscape",
+        "resolution_tier": diptych_resolution_tier(left, right),
+        "creation_date": primary["creation_date"],
+        "year": primary.get("year", ""),
+        "month_day": primary.get("month_day", ""),
+        "date_label": dip_date,
+        "age_badge": primary.get("age_badge") or secondary.get("age_badge") or "",
+        "is_subject": bool(left.get("is_subject") or right.get("is_subject")),
+        "is_favorite": bool(left.get("is_favorite") or right.get("is_favorite")),
+        "frame_score": avg_fscore,
+        "pair_affinity": pair_affinity,
+        "channels": merged_channels,
+        "color_palette": primary["color_palette"],
+        "visual_theme": primary["visual_theme"],
+        "display_caption": dip_caption,
+        "search_detail": f"{left['display_caption']}; {left.get('search_detail') or ''} | {right['display_caption']}; {right.get('search_detail') or ''}",
+        "tags": list(dict.fromkeys((left.get("tags") or []) + (right.get("tags") or [])))[:14],
+        "accent_rgb": avg_rgb,
+    }
+
+
 def rerender_manifest_diptychs(
     album_dir: Path,
     photo_by_id: Dict[str, Dict[str, Any]],
@@ -1150,7 +1373,7 @@ def rerender_manifest_diptychs(
     only_changed_ids: Optional[Set[str]] = None,
     force_rebuild: bool = False,
 ) -> int:
-    """Re-render missing or upgraded `1600x960` diptych JPEGs in place."""
+    """Re-render missing or upgraded `1920x1200` diptych JPEGs in place."""
     rebuilt = 0
     for slide in slides:
         if slide.get("kind") != "diptych":
@@ -1167,7 +1390,7 @@ def rerender_manifest_diptychs(
         elif not force_rebuild and dip_dst.is_file():
             continue
         lp, rp = photo_by_id[left_id], photo_by_id[right_id]
-        render_diptych_jpeg(
+        w, h = render_diptych_jpeg(
             album_dir / lp["rel_path"],
             album_dir / rp["rel_path"],
             lp["focal_xy"],
@@ -1176,11 +1399,9 @@ def rerender_manifest_diptychs(
             rp["accent_rgb"],
             dip_dst,
         )
-        slide["resolution_tier"] = (
-            "full_2048"
-            if lp.get("resolution_tier") == "full_2048" and rp.get("resolution_tier") == "full_2048"
-            else ("mixed_2048" if "full_2048" in (lp.get("resolution_tier"), rp.get("resolution_tier")) else "thumb_640")
-        )
+        slide["width"], slide["height"] = w, h
+        slide["aspect_ratio"] = round(w / h, 4)
+        slide["resolution_tier"] = diptych_resolution_tier(lp, rp)
         rebuilt += 1
     return rebuilt
 
@@ -1190,7 +1411,7 @@ def upgrade_originals_in_place(
     usb_originals_dir: Path,
     usb_daemon_dir: Path,
 ) -> int:
-    """Upgrade any `thumb_640` entries in `manifest.json` when iPhone + USBCameraBridge are live."""
+    """Replace lower-resolution photos in the manifest with available originals."""
     manifest_path = out_dir / "manifest.json"
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Manifest not found at {manifest_path}. Run full extraction first.")
@@ -1206,7 +1427,7 @@ def upgrade_originals_in_place(
     search_dirs = [usb_originals_dir, usb_download_cache]
 
     bridge_live = is_usb_bridge_alive(usb_daemon_dir)
-    print(f"[upgrade] {len(pending)} photos at thumb_640; USBCameraBridge live={bridge_live}", flush=True)
+    print(f"[upgrade] {len(pending)} photos below full_2048; USBCameraBridge live={bridge_live}", flush=True)
 
     missing_usb_ids = [
         p["local_id"]
@@ -1227,7 +1448,7 @@ def upgrade_originals_in_place(
         w, h = transcode_to_srgb_jpeg(orig, dst, max_dim=2048, enhance_thumb=False)
         p["width"], p["height"] = w, h
         p["aspect_ratio"] = round(w / float(max(1, h)), 4)
-        p["resolution_tier"] = "full_2048"
+        p["resolution_tier"] = resolution_tier(w, h)
         p["accent_rgb"] = compute_accent_rgb(dst)
         upgraded_ids.add(p["id"])
 
@@ -1238,16 +1459,17 @@ def upgrade_originals_in_place(
             if slide.get("kind") == "single" and slide.get("photo_id") in upgraded_ids:
                 p = photo_by_id[slide["photo_id"]]
                 slide["width"], slide["height"] = p["width"], p["height"]
-                slide["resolution_tier"] = "full_2048"
+                slide["resolution_tier"] = p["resolution_tier"]
                 slide["accent_rgb"] = p["accent_rgb"]
         rerender_manifest_diptychs(out_dir, photo_by_id, slides, only_changed_ids=upgraded_ids)
 
         manifest["updated_at"] = datetime.now(timezone.utc).isoformat()
         manifest["stats"]["full_2048_photos"] = sum(1 for p in photos if p["resolution_tier"] == "full_2048")
-        manifest["stats"]["thumb_640_photos"] = sum(1 for p in photos if p["resolution_tier"] != "full_2048")
+        manifest["stats"]["sub_hd_photos"] = sum(1 for p in photos if p["resolution_tier"] == "sub_hd")
+        manifest["stats"]["thumb_640_photos"] = sum(1 for p in photos if p["resolution_tier"] == "thumb_640")
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
-    print(f"[upgrade] Upgraded {len(upgraded_ids)} curated photos to full_2048.", flush=True)
+    print(f"[upgrade] Upgraded {len(upgraded_ids)} curated photos from originals.", flush=True)
     return len(upgraded_ids)
 
 
@@ -1325,10 +1547,9 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         orig_path = src_override or ipc_resolved.get(lid) or find_existing_original(lid, search_dirs)
         if orig_path is not None:
             w, h = transcode_to_srgb_jpeg(orig_path, dst_path, max_dim=2048, enhance_thumb=False)
-            res_tier = "full_2048"
         else:
             w, h = transcode_to_srgb_jpeg(Path(item["thumb_path"]), dst_path, max_dim=640, enhance_thumb=True)
-            res_tier = "thumb_640"
+        res_tier = resolution_tier(w, h)
 
         vis = item["_vision"]
         dt = parse_iso_dt(item.get("creation_date"))
@@ -1374,13 +1595,12 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         if existing_f.name not in expected_photo_files:
             existing_f.unlink(missing_ok=True)
 
-    # Stage 5: Pair compatible portrait winners into 1600x960 museum diptychs
+    # Stage 5: Pair compatible portrait winners into 1920x1200 museum diptychs
     paired = pair_portrait_diptychs(single_records)
-    print(f"[stage 5] Rendering {len(paired)} side-by-side 1600x960 portrait diptychs...", flush=True)
+    print(f"[stage 5] Rendering {len(paired)} side-by-side 1920x1200 portrait diptychs...", flush=True)
 
     expected_diptych_files: Set[str] = set()
     diptych_slides: List[Dict[str, Any]] = []
-    paired_member_ids: Set[str] = set()
 
     for left, right, pair_affinity in paired:
         pair_key = f"{left['local_id']}::{right['local_id']}"
@@ -1398,87 +1618,15 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             right["accent_rgb"],
             dip_path,
         )
-        paired_member_ids.add(left["id"])
-        paired_member_ids.add(right["id"])
 
-        merged_channels = list(dict.fromkeys(left["channels"] + right["channels"]))
-        avg_fscore = round((left["frame_score"] + right["frame_score"]) / 2.0, 2)
-        if avg_fscore >= 8.5 and "featured" not in merged_channels:
-            merged_channels.insert(0, "featured")
-        elif avg_fscore < 8.5:
-            merged_channels = [c for c in merged_channels if c != "featured"]
-        merged_channels.append("diptychs")
-
-        avg_rgb = [
-            int(round((left["accent_rgb"][k] + right["accent_rgb"][k]) / 2.0))
-            for k in range(3)
-        ]
-
-        # Clean combined caption: if same day/theme, use the higher-scored caption; else join gracefully
-        if left["date_label"] == right["date_label"]:
-            dip_date = left["date_label"]
-        else:
-            dip_date = f"{left['date_label']} · {right['date_label']}"
-
-        primary = left if left["frame_score"] >= right["frame_score"] else right
-        secondary = right if primary is left else left
-        if left["visual_theme"] == right["visual_theme"] or (left["creation_date"] or "")[:10] == (right["creation_date"] or "")[:10]:
-            dip_caption = primary["display_caption"]
-        else:
-            dip_caption = f"{left['display_caption']} · {right['display_caption']}"
-            if len(dip_caption) > 64:
-                dip_caption = primary["display_caption"]
-
-        res_tier = (
-            "full_2048"
-            if left["resolution_tier"] == "full_2048" and right["resolution_tier"] == "full_2048"
-            else ("mixed_2048" if "full_2048" in (left["resolution_tier"], right["resolution_tier"]) else "thumb_640")
-        )
-
-        diptych_slides.append(
-            {
-                "id": did,
-                "kind": "diptych",
-                "member_ids": [left["id"], right["id"]],
-                "src": f"/diptychs/{dfname}",
-                "rel_path": f"diptychs/{dfname}",
-                "width": dw,
-                "height": dh,
-                "aspect_ratio": round(dw / float(dh), 4),
-                "orientation": "landscape",
-                "resolution_tier": res_tier,
-                "creation_date": primary["creation_date"],
-                "year": primary["year"],
-                "month_day": primary["month_day"],
-                "date_label": dip_date,
-                "age_badge": primary["age_badge"] or secondary["age_badge"],
-                "is_subject": left["is_subject"] or right["is_subject"],
-                "is_favorite": left["is_favorite"] or right["is_favorite"],
-                "frame_score": avg_fscore,
-                "pair_affinity": pair_affinity,
-                "channels": merged_channels,
-                "color_palette": primary["color_palette"],
-                "visual_theme": primary["visual_theme"],
-                "display_caption": dip_caption,
-                "search_detail": f"{left['display_caption']}; {left['search_detail']} | {right['display_caption']}; {right['search_detail']}",
-                "tags": list(dict.fromkeys((left["tags"] or []) + (right["tags"] or [])))[:14],
-                "accent_rgb": avg_rgb,
-            }
-        )
+        diptych_slides.append(build_diptych_slide_record(did, dfname, left, right, pair_affinity, dw, dh))
 
     for existing_d in diptychs_dir.glob("*.jpg"):
         if existing_d.name not in expected_diptych_files:
             existing_d.unlink(missing_ok=True)
 
-    # Build Ambient Frame Slides:
-    # - All diptych slides (turning 2 portraits into 1 full-frame 16:10 slide)
-    # - All landscape/square single winners
-    # - Unpaired portrait winners (plus top iconic favorite portraits >= 9.1 so they can also shine solo)
     frame_slides_raw: List[Dict[str, Any]] = list(diptych_slides)
     for rec in single_records:
-        is_unpaired_portrait = rec["id"] not in paired_member_ids
-        is_landscape_or_sq = rec["aspect_ratio"] >= 0.92
-        is_iconic_solo = rec["is_favorite"] and rec["frame_score"] >= 9.2
         slide_copy = {
             "id": rec["id"],
             "photo_id": rec["id"],
@@ -1506,22 +1654,16 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             "search_detail": rec["search_detail"],
             "tags": rec["tags"],
             "accent_rgb": rec["accent_rgb"],
-            "in_default_frame": bool(is_landscape_or_sq or is_unpaired_portrait or is_iconic_solo),
+            "in_default_frame": bool(rec["aspect_ratio"] >= PORTRAIT_MAX_ASPECT),
         }
         frame_slides_raw.append(slide_copy)
-
-    for d_slide in diptych_slides:
-        d_slide["in_default_frame"] = True
 
     sequenced_slides = interleave_slides_for_frame(frame_slides_raw)
 
     # Stage 6: Build OpenAI Semantic Search Embeddings (`text-embedding-3-large`)
     print(f"[stage 6] Computing text-embedding-3-large vectors for {len(sequenced_slides)} slides...", flush=True)
-    embed_docs = [build_slide_embedding_doc(s) for s in sequenced_slides]
-    embed_ids = [s["id"] for s in sequenced_slides]
-    vectors = gateway.embed_texts(embed_docs, model="text-embedding-3-large")
     embeddings_path = out_dir / "album_embeddings.npz"
-    np.savez_compressed(embeddings_path, ids=np.array(embed_ids), vectors=vectors)
+    indexed_count = index_album_slides(gateway, out_dir, sequenced_slides)
 
     # Compute total vision tokens across entire cache + fresh calls for transparent reporting
     full_cache = json.loads(args.cache.read_text(encoding="utf-8")) if args.cache.is_file() else {}
@@ -1566,9 +1708,11 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             "curated_photos": len(clean_photos),
             "diptych_slides": len(diptych_slides),
             "total_searchable_slides": len(sequenced_slides),
+            "indexed_slides": indexed_count,
             "default_frame_slides": sum(1 for s in sequenced_slides if s.get("in_default_frame")),
             "full_2048_photos": sum(1 for p in clean_photos if p["resolution_tier"] == "full_2048"),
-            "thumb_640_photos": sum(1 for p in clean_photos if p["resolution_tier"] != "full_2048"),
+            "sub_hd_photos": sum(1 for p in clean_photos if p["resolution_tier"] == "sub_hd"),
+            "thumb_640_photos": sum(1 for p in clean_photos if p["resolution_tier"] == "thumb_640"),
             "years": year_dist,
             "orientations": orient_dist,
             "channel_counts": channel_counts,

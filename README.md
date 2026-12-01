@@ -19,7 +19,7 @@ Even dedicated $200 Wi-Fi frames go stale because nobody keeps up with manually 
    - Scans any exported photo folder (`--source-dir`) or reads directly from a USB-connected iPhone on macOS via `ImageCaptureCore` (strictly read-only, zero iCloud required).
    - Scores every shot with OpenAI Vision to drop receipts, screenshots, clutter, closed eyes, and private/awkward frames while surfacing food, pets, family, travel, and quiet scenery.
    - Deduplicates bursts (`64-bit dHash` + 2-hour/daily caps) and paces memories across every year and season in your archive so one recent trip never drowns out five years of life.
-2. **Zero-Crop `1600×960` (`16:10`) Museum Diptychs:**
+2. **Zero-Crop `1920×1200` (`16:10`) Museum Diptychs:**
    - Detects `focal_xy` face/subject coordinates and pairs vertical iPhone portraits that share color mood (`warm_gold`, `alpine_cool`, `lush_green`, `soft_neutral`, `vibrant`) and capture windows side by side on a `#0b0e13` + dominant-accent matte—so `1024×600` and `960×480` screens never clip foreheads.
 3. **Search & Cast by Memory (`text-embedding-3-large`):**
    - Indexes every slide semantically so you can open `/remote` or `/gallery` on your phone, type *"snowy mountain ski trip"* or *"shared hotpot dinner"*, and cast that exact mood across your home displays.
@@ -87,7 +87,7 @@ uv run python -m echoframe.serve_album --host "$WIFI_IP" --port 8765
 
 | Route | Purpose |
 | :--- | :--- |
-| `http://<WIFI_IP>:8765/?autostart=1` | **Ambient Display** — ES5 dual-buffer crossfade, `1600×960` diptychs, dominant-color radial glow, offline `sw.js` cache |
+| `http://<WIFI_IP>:8765/?autostart=1` | **Ambient Display** — ES5 dual-buffer crossfade, `1920×1200` diptychs, dominant-color radial glow, offline `sw.js` cache |
 | `http://<WIFI_IP>:8765/gallery` | **Semantic Gallery** — Natural-language `text-embedding-3-large` search, channel tabs, one-click cast & hide |
 | `http://<WIFI_IP>:8765/remote` | **Pocket Remote** — Transport (`Prev` / `Pause` / `Next`), prompt casting, cadence (`10s / 30s / 60s / 5m`), live display heartbeats |
 
@@ -112,7 +112,7 @@ uv run python -m echoframe.deploy_webos_tv --tv-ip <TV_IP>
 | Path | Description |
 | :--- | :--- |
 | `echoframe/cli.py` | `echoframe` console entrypoint: `ad-check`, `curate`, `export` |
-| `echoframe/extract_iphone_album.py` | AI Vision safety/aesthetic pass, temporal & `dHash` deduplication, `focal_xy` `1600×960` portrait diptych renderer, and `text-embedding-3-large` indexer |
+| `echoframe/extract_iphone_album.py` | AI Vision safety/aesthetic pass, temporal & `dHash` deduplication, `focal_xy` `1920×1200` portrait diptych renderer, and `text-embedding-3-large` indexer |
 | `echoframe/export_amazon_photos.py` | Lossless EXIF `DateTimeOriginal` injector, solo-portrait `16:10` gallery matter, and SHA-256 incremental delta exporter |
 | `echoframe/configure_alexa_ad_free.py` | Alexa `behaviors/automations` 3-hour Photo Frame scheduler, live preview trigger, and DNS sinkhole verifier |
 | `echoframe/serve_album.py` | Zero-dependency multi-device HTTP server (`/`, `/gallery`, `/remote`, semantic/lexical search, display heartbeats) |
