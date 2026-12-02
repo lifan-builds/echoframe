@@ -32,6 +32,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -909,7 +910,7 @@ def resolution_tier(w: int, h: int) -> str:
 def transcode_to_srgb_jpeg(src_path: Path, dst_path: Path, max_dim: int = 2048, enhance_thumb: bool = False) -> Tuple[int, int]:
     """Convert HEIC/JPG to crisp EXIF-oriented sRGB JPEG."""
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    if src_path.suffix.lower() in (".heic", ".heif") or max_dim >= 1200 and not enhance_thumb:
+    if shutil.which("sips") and (src_path.suffix.lower() in (".heic", ".heif") or max_dim >= 1200 and not enhance_thumb):
         cmd = ["sips", "-s", "format", "jpeg", "-s", "formatOptions", "92"]
         if max(probe_image_dimensions(src_path)) > max_dim:
             cmd.extend(["-Z", str(max_dim)])

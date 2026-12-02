@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -160,6 +161,7 @@ class CurationTests(unittest.TestCase):
                 self.assertEqual(preview.size, (360, 640))
             self.assertAlmostEqual(item["sharpness_p99"], compute_sharpness_p99(thumb))
 
+    @unittest.skipUnless(shutil.which("sips"), "requires macOS sips for HEIC conversion")
     def test_probe_reads_display_dimensions_of_rotated_heic(self):
         with tempfile.TemporaryDirectory() as tmp:
             jpg, heic = Path(tmp) / "camera.jpg", Path(tmp) / "camera.heic"
