@@ -294,13 +294,13 @@ def get_update_status(
     force_refresh: bool = False,
     allow_in_tests: bool = False,
     fetch_fn: Callable[[str, float], str | None] | None = None,
-    now_fn: Callable[[], float] = time.time,
+    now_fn: Callable[[], float] | None = None,
     current_version: str | None = None,
     install_kind: str | None = None,
     executable: str | None = None,
 ) -> UpdateStatus:
     """Return cached or freshly checked EchoFrame version status."""
-    now_ts = now_fn()
+    now_ts = (now_fn or time.time)()
     cur_ver = current_version or get_current_version(repo_dir)
     cache_path = get_update_check_cache_path()
     cached = _read_update_cache_file(cache_path)
@@ -369,12 +369,12 @@ def get_update_status(
 def mark_update_notified(
     latest_version: str,
     *,
-    now_fn: Callable[[], float] = time.time,
+    now_fn: Callable[[], float] | None = None,
 ) -> None:
     cache_path = get_update_check_cache_path()
     cached = _read_update_cache_file(cache_path)
     cached["last_notified_version"] = latest_version
-    cached["last_notified_ts"] = now_fn()
+    cached["last_notified_ts"] = (now_fn or time.time)()
     _write_update_cache_file(cache_path, cached)
 
 
@@ -416,7 +416,7 @@ def run_update(
     executable: str | None = None,
     allow_in_tests: bool = False,
     fetch_fn: Callable[[str, float], str | None] | None = None,
-    now_fn: Callable[[], float] = time.time,
+    now_fn: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
     """Check for updates or upgrade EchoFrame using the command matching its install kind."""
     kind = install_kind or detect_install_kind(repo_dir, executable=executable)
