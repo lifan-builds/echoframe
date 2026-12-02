@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. EchoFrame; Section 7 attribution terms in ATTRIBUTION.md.
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
@@ -287,6 +288,55 @@ class CuratedAlbumServerTests(unittest.TestCase):
         with self.post_json("/api/hide", {"id": "p_001", "hidden": True}) as r:
             hres = json.load(r)
         self.assertEqual(hres["state"]["slides"], [])
+
+    def test_zero_key_custom_embedding_search_and_dimension_guard(self):
+        seen_models = []
+        return_vec = [0.0, 1.0, 0.0]
+
+        class EmbedStub(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+                seen_models.append((body.get("model"), self.headers.get("Authorization")))
+                raw = json.dumps({"data": [{"index": 0, "embedding": return_vec}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        stub = ThreadingHTTPServer(("127.0.0.1", 0), EmbedStub)
+        t = threading.Thread(target=stub.serve_forever, daemon=True)
+        t.start()
+        try:
+            manifest_path = self.album / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["embedding_model"] = "google/siglip2-so400m-patch14-384"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            srv = AlbumServer(
+                ("127.0.0.1", 0),
+                self.album,
+                gateway_url=f"http://127.0.0.1:{stub.server_port}/v1",
+                api_key="",
+            )
+            res = srv.semantic_search("cozy moment")
+            self.assertEqual(res["mode"], "openai_embeddings")
+            self.assertEqual(res["results"][0]["id"], "p_001")
+            self.assertEqual(seen_models[0], ("google/siglip2-so400m-patch14-384", None))
+
+            # Mismatched query dimension falls back cleanly to lexical search instead of raising ValueError
+            return_vec = [1.0, 0.0, 0.0, 0.0, 0.0]
+            srv._query_vec_cache.clear()
+            fallback = srv.semantic_search("alpine ski")
+            self.assertEqual(fallback["mode"], "lexical_fallback")
+            self.assertEqual(fallback["results"][0]["id"], "d_001")
+            srv.server_close()
+        finally:
+            stub.shutdown()
+            stub.server_close()
 
 
 if __name__ == "__main__":

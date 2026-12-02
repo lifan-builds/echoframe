@@ -31,8 +31,21 @@ WEB = ROOT / "web"
 DEFAULT_CURATED_DIR = Path.cwd() / "data" / "album"
 PROFILE_PATH = Path.cwd() / "private" / "profile.json"
 _PROFILE = json.loads(PROFILE_PATH.read_text(encoding="utf-8")) if PROFILE_PATH.is_file() else {}
-DEFAULT_GATEWAY = os.environ.get("OPENAI_BASE_URL") or _PROFILE.get("openai_base_url") or "https://api.openai.com/v1"
-GATEWAY_TOKEN = os.environ.get("OPENAI_API_KEY") or _PROFILE.get("openai_api_key") or ""
+DEFAULT_GATEWAY = (
+    os.environ.get("EMBED_BASE_URL")
+    or os.environ.get("COLAB_BASE_URL")
+    or os.environ.get("OPENAI_BASE_URL")
+    or _PROFILE.get("embed_base_url")
+    or _PROFILE.get("openai_base_url")
+    or "https://api.openai.com/v1"
+)
+GATEWAY_TOKEN = (
+    os.environ.get("COLAB_API_KEY")
+    or os.environ.get("OPENAI_API_KEY")
+    or _PROFILE.get("colab_api_key")
+    or _PROFILE.get("openai_api_key")
+    or ""
+)
 
 IMAGE_TYPES = {
     ".jpg": "image/jpeg",
@@ -136,9 +149,16 @@ def is_slide_hidden(slide: dict, hidden_ids: set[str]) -> bool:
 class AlbumServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, photos: Path | None = None, gateway_url: str = DEFAULT_GATEWAY):
+    def __init__(
+        self,
+        address,
+        photos: Path | None = None,
+        gateway_url: str = DEFAULT_GATEWAY,
+        api_key: str = GATEWAY_TOKEN,
+    ):
         self._photos: Path | None = None
         self.gateway_url = gateway_url.rstrip("/")
+        self.api_key = api_key
         self.clients: dict[str, dict] = {}
         self.lock = threading.Lock()
 
@@ -412,19 +432,21 @@ class AlbumServer(ThreadingHTTPServer):
             "state": state,
         }
 
-    def _embed_query_live(self, query: str) -> list[float] | None:
-        key = query.strip().lower()
+    def _embed_query_live(self, query: str, model: str = "text-embedding-3-large") -> list[float] | None:
+        if not self.api_key and self.gateway_url.startswith("https://api.openai.com"):
+            return None
+        key = f"{model}::{query.strip().lower()}"
         with self.lock:
             if key in self._query_vec_cache:
                 return self._query_vec_cache[key]
-        payload = json.dumps({"model": "text-embedding-3-large", "input": [query.strip()]}).encode("utf-8")
+        payload = json.dumps({"model": model, "input": [query.strip()]}).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
         req = urllib.request.Request(
             f"{self.gateway_url}/embeddings",
             data=payload,
-            headers={
-                "Authorization": f"Bearer {GATEWAY_TOKEN}",
-                "Content-Type": "application/json",
-            },
+            headers=headers,
             method="POST",
         )
         try:
@@ -459,8 +481,19 @@ class AlbumServer(ThreadingHTTPServer):
         mode = "lexical_fallback"
         scored: list[tuple[float, dict]] = []
 
-        q_vec = self._embed_query_live(q) if (manifest is not None and np is not None and self._embed_matrix is not None) else None
-        if q_vec is not None and self._embed_matrix is not None and len(self._embed_ids) > 0:
+        embed_model = str((manifest or {}).get("embedding_model") or os.environ.get("EMBED_MODEL") or "text-embedding-3-large")
+        q_vec = (
+            self._embed_query_live(q, model=embed_model)
+            if (manifest is not None and np is not None and self._embed_matrix is not None)
+            else None
+        )
+        if (
+            q_vec is not None
+            and self._embed_matrix is not None
+            and self._embed_matrix.ndim == 2
+            and self._embed_matrix.shape[1] == len(q_vec)
+            and len(self._embed_ids) > 0
+        ):
             mode = "openai_embeddings"
             q_arr = np.asarray(q_vec, dtype=np.float32)
             cos_scores = self._embed_matrix @ q_arr
@@ -760,6 +793,7 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1", help="Use your Wi-Fi IP (or 0.0.0.0) to expose to the LAN")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--photos", type=Path, help="Serve curated data/album directory or a plain JPG/PNG/WebP folder")
+    parser.add_argument("--embed-base-url", default=DEFAULT_GATEWAY, help="Optional OpenAI-compatible /embeddings URL for live vector query search")
     args = parser.parse_args()
 
     chosen_photos = args.photos
@@ -769,7 +803,7 @@ def main() -> None:
     if chosen_photos and not chosen_photos.is_dir():
         parser.error("Photo directory does not exist")
 
-    server = AlbumServer((args.host, args.port), chosen_photos)
+    server = AlbumServer((args.host, args.port), chosen_photos, gateway_url=args.embed_base_url)
     base_url = f"http://{args.host}:{server.server_port}"
     print(f"Ambient Frame: {base_url}/", flush=True)
     print(f"Gallery UI:    {base_url}/gallery", flush=True)

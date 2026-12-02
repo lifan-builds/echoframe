@@ -17,11 +17,11 @@ Even dedicated $200 Wi-Fi frames go stale because nobody keeps up with manually 
 
 1. **AI-Native Curation Over Your Raw iPhone Library (`echoframe curate` + `swift/USBCameraBridge.swift`):**
    - Scans any exported photo folder (`--source-dir`) or reads directly from a USB-connected iPhone on macOS via `ImageCaptureCore` (strictly read-only, zero iCloud required).
-   - Scores every shot with OpenAI Vision to drop receipts, screenshots, clutter, closed eyes, and private/awkward frames while surfacing food, pets, family, travel, and quiet scenery.
+   - Scores every shot with OpenAI Vision (`gpt-4.1-mini`) or open-weights Colab GPUs (`Qwen2.5-VL-7B-Instruct` + `SigLIP2` for **$0 API spend**) to drop receipts, screenshots, clutter, closed eyes, and private/awkward frames while surfacing food, pets, family, travel, and quiet scenery.
    - Deduplicates bursts (`64-bit dHash` + 2-hour/daily caps) and paces memories across every year and season in your archive so one recent trip never drowns out five years of life.
 2. **Zero-Crop `1920×1200` (`16:10`) Museum Diptychs:**
    - Detects `focal_xy` face/subject coordinates and pairs vertical iPhone portraits that share color mood (`warm_gold`, `alpine_cool`, `lush_green`, `soft_neutral`, `vibrant`) and capture windows side by side on a `#0b0e13` + dominant-accent matte—so `1024×600` and `960×480` screens never clip foreheads.
-3. **Search & Cast by Memory (`text-embedding-3-large`):**
+3. **Search & Cast by Memory (`text-embedding-3-large` / `SigLIP2`):**
    - Indexes every slide semantically so you can open `/remote` or `/gallery` on your phone, type *"snowy mountain ski trip"* or *"shared hotpot dinner"*, and cast that exact mood across your home displays.
 4. **Reclaiming Echo Show From "Sponsored" Ads (`echoframe ad-check` + [`docs/echo-show-ad-architecture.md`](docs/echo-show-ad-architecture.md)):**
    - Reverse-engineered from Vega OS 1.3 (`hypnos`) and Fire OS 5.5 (`knight`): sinkholes the 4 outbound `Juno` ad-fill beacons (`advertising.amazon.dev`, `jet.amazon`, `amazon-adsystem.com`, `unagi-na.amazon.com`) via Echo Show's built-in Wi-Fi `DNS 1 / DNS 2` or NextDNS while keeping Alexa voice, timers, and `m.media-amazon.com` photos working, paired with rolling 3-hour `"Start Photo Frame"` routines and lossless EXIF-dated `2048px` sync (`~390` slides = `~286 MB`, `< 6%` of Amazon Photos' free 5 GB tier).
@@ -57,6 +57,21 @@ Point EchoFrame at any exported folder of iPhone photos (HEIC/JPEG/PNG/WebP):
 ```bash
 export OPENAI_API_KEY="sk-..."
 echoframe curate --source-dir ~/Pictures/iPhone-Export
+```
+
+#### `$0` Colab GPU Curation (Zero OpenAI API Key)
+
+Curate 10,000+ photos for `$0` API spend using `Qwen/Qwen2.5-VL-7B-Instruct` + `google/siglip2-so400m-patch14-384` on Google Colab (`L4`/`A100`/`H100`) or any local vLLM/OpenAI-compatible GPU server—preserving every safety gate, `focal_xy` `1920×1200` diptych, and resumable cache:
+
+```bash
+# Option A: Offline Google Drive / Colab batch (only 640px thumbs leave your Mac; 2048px masters stay local)
+echoframe curate --source-dir ~/Pictures/iPhone-Export --export-batch data/colab_batch.json
+# -> Run echoframe_gpu_curator.ipynb on Colab GPU -> produces colab_results.json
+echoframe curate --source-dir ~/Pictures/iPhone-Export --import-results data/colab_results.json
+
+# Option B: Live Colab tunnel / local vLLM OpenAI-compatible endpoint
+echoframe curate --source-dir ~/Pictures/iPhone-Export --backend colab \
+  --vision-base-url http://127.0.0.1:8000/v1 --api-key "$COLAB_API_KEY"
 ```
 
 *(Optional macOS direct USB mode — zero iCloud required: from a clone, compile the read-only `ImageCaptureCore` daemon with `swiftc -O swift/USBCameraBridge.swift -o data/bin/USBCameraBridge`, connect and unlock your iPhone, and run `./data/bin/USBCameraBridge ./data/usb_daemon` to pull `2048px` masters automatically.)*

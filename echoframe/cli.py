@@ -112,7 +112,7 @@ def _maybe_print_tty_update_notice() -> None:
 
 COMMANDS = {
     "ad-check": (ad_check, "Verify Echo Show Juno ad-beacon DNS sinkholing (zero API keys)"),
-    "curate": (curate, "AI-curate a photo folder or USB iPhone into 16:10 slides (needs OPENAI_API_KEY)"),
+    "curate": (curate, "AI-curate a photo folder or USB iPhone into 16:10 slides (OpenAI or $0 Colab GPU)"),
     "export": (export, "Export curated slides as an Amazon Photos upload bundle for Echo Show"),
     "update": (update, "Check for updates or upgrade EchoFrame to the latest release"),
 }

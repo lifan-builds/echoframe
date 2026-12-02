@@ -44,6 +44,16 @@ class CurateTests(unittest.TestCase):
             self.assertEqual(help_result.returncode, 0, help_result.stderr)
             self.assertIn("https://api.openai.com/v1", help_result.stdout)
             self.assertIn("gpt-4.1-mini", help_result.stdout)
+            self.assertIn("--backend", help_result.stdout)
+            self.assertIn("--export-batch", help_result.stdout)
+            self.assertIn("--import-results", help_result.stdout)
+
+            conflict = subprocess.run(
+                command + ["--export-batch", "a.json", "--import-results", "b.json"],
+                cwd=cwd, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(conflict.returncode, 2)
+            self.assertIn("cannot be used together", conflict.stderr)
 
             result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 2)

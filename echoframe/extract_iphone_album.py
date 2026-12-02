@@ -63,6 +63,24 @@ DEFAULT_VISION_CACHE = Path.cwd() / "data/ambient_vision_cache.json"
 DEFAULT_GATEWAY = os.environ.get("OPENAI_BASE_URL") or PROFILE.get("openai_base_url") or "https://api.openai.com/v1"
 GATEWAY_TOKEN = os.environ.get("OPENAI_API_KEY") or PROFILE.get("openai_api_key") or ""
 DEFAULT_VISION_MODEL = os.environ.get("VISION_MODEL") or PROFILE.get("vision_model") or "gpt-4.1-mini"
+DEFAULT_COLAB_GATEWAY = (
+    os.environ.get("COLAB_BASE_URL")
+    or os.environ.get("VISION_BASE_URL")
+    or PROFILE.get("colab_base_url")
+    or "http://127.0.0.1:8000/v1"
+)
+DEFAULT_COLAB_VISION_MODEL = (
+    os.environ.get("COLAB_VISION_MODEL")
+    or PROFILE.get("colab_vision_model")
+    or "Qwen/Qwen2.5-VL-7B-Instruct"
+)
+DEFAULT_COLAB_EMBED_MODEL = (
+    os.environ.get("COLAB_EMBED_MODEL")
+    or PROFILE.get("colab_embed_model")
+    or "google/siglip2-so400m-patch14-384"
+)
+BATCH_FORMAT_V1 = "echoframe.curate_batch.v1"
+RESULTS_FORMAT_V1 = "echoframe.curate_results.v1"
 
 SUBJECT_NAME = str(PROFILE.get("subject_name") or "").strip()
 SUBJECT_BIRTH_DATE = date.fromisoformat(PROFILE["subject_birth_date"]) if PROFILE.get("subject_birth_date") else None
@@ -311,16 +329,78 @@ def hamming_hex(a: str, b: str) -> int:
         return 64
 
 
+def parse_json_object(raw_text: str) -> Dict[str, Any]:
+    """Parse a JSON object from model output, tolerating markdown code fences."""
+    txt = (raw_text or "").strip()
+    try:
+        parsed = json.loads(txt)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    fenced = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.IGNORECASE | re.DOTALL).strip()
+    try:
+        parsed = json.loads(fenced)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    start = fenced.find("{")
+    end = fenced.rfind("}")
+    if start != -1 and end > start:
+        parsed = json.loads(fenced[start : end + 1])
+        if isinstance(parsed, dict):
+            return parsed
+    raise ValueError(f"Expected JSON object from vision model, got: {txt[:200]!r}")
+
+
+def build_vision_meta_hint(item: Dict[str, Any]) -> Dict[str, Any]:
+    dt = parse_iso_dt(item.get("creation_date"))
+    post_birth = bool(SUBJECT_BIRTH_DATE and dt and dt.date() >= SUBJECT_BIRTH_DATE)
+    is_subj = bool((item.get("is_subject_moment")) and post_birth)
+    meta_hint: Dict[str, Any] = {
+        "date": (item.get("creation_date") or "")[:10],
+        "aspect_ratio": round(float(item.get("aspect_ratio") or 1.0), 3),
+        "is_favorite": bool(item.get("is_favorite")),
+        "prior_caption": item.get("caption") or "",
+        "prior_tags": (item.get("scene_tags") or [])[:6],
+        "prior_aesthetic": item.get("aesthetic_score"),
+    }
+    if is_subj and SUBJECT_NAME:
+        meta_hint["milestone_subject"] = SUBJECT_NAME
+    return meta_hint
+
+
+def build_vision_user_prompt(meta_hint: Dict[str, Any]) -> str:
+    return (
+        "Evaluate this candidate photo for the ambient frame and return valid JSON only "
+        "(ambient_safe, frame_score, channels, focal_xy, color_palette, visual_theme, display_caption). "
+        f"Metadata JSON: {json.dumps(meta_hint)}"
+    )
+
+
 class NoEmbeddingAccounts(RuntimeError):
     """The local gateway has no eligible Platform API account for embeddings."""
 
 
 class LocalGateway:
-    """OpenAI-compatible client bound strictly to local Quotaswitch gateway with store=False."""
+    """OpenAI-compatible client supporting OpenAI, local gateways, and $0 Colab GPU endpoints."""
 
-    def __init__(self, base_url: str = DEFAULT_GATEWAY, token: str = GATEWAY_TOKEN, timeout: int = 75) -> None:
+    def __init__(
+        self,
+        base_url: str = DEFAULT_GATEWAY,
+        token: str = GATEWAY_TOKEN,
+        timeout: int = 75,
+        *,
+        embed_base_url: Optional[str] = None,
+        embed_token: Optional[str] = None,
+        backend: str = "openai",
+    ) -> None:
         self.base_url = base_url.rstrip("/")
+        self.embed_base_url = (embed_base_url or base_url).rstrip("/")
         self.token = token
+        self.embed_token = token if embed_token is None else embed_token
+        self.backend = backend
         self.timeout = timeout
         self.lock = threading.Lock()
         self.usage_stats = {
@@ -333,16 +413,25 @@ class LocalGateway:
             "embedding_tokens": 0,
         }
 
-    def post_json(self, path: str, payload: Dict[str, Any], retries: int = 3) -> Dict[str, Any]:
+    def post_json(
+        self,
+        path: str,
+        payload: Dict[str, Any],
+        retries: int = 3,
+        *,
+        base_url: Optional[str] = None,
+        token: Optional[str] = None,
+    ) -> Dict[str, Any]:
         raw_body = json.dumps(payload).encode("utf-8")
-        headers = {
-            "Authorization": f"Bearer {self.token}",
-            "Content-Type": "application/json",
-        }
+        effective_base = (base_url or self.base_url).rstrip("/")
+        effective_token = self.token if token is None else token
+        headers = {"Content-Type": "application/json"}
+        if effective_token:
+            headers["Authorization"] = f"Bearer {effective_token}"
         last_err: Optional[Exception] = None
         for attempt in range(retries):
             req = urllib.request.Request(
-                f"{self.base_url}{path}",
+                f"{effective_base}{path}",
                 data=raw_body,
                 headers=headers,
                 method="POST",
@@ -375,36 +464,16 @@ class LocalGateway:
     def evaluate_ambient_photo(self, item: Dict[str, Any], model: str = DEFAULT_VISION_MODEL) -> Dict[str, Any]:
         thumb_path = Path(item["thumb_path"])
         b64 = base64.b64encode(thumb_path.read_bytes()).decode("ascii")
-        dt = parse_iso_dt(item.get("creation_date"))
-        post_birth = bool(SUBJECT_BIRTH_DATE and dt and dt.date() >= SUBJECT_BIRTH_DATE)
-        is_subj = bool((item.get("is_subject_moment")) and post_birth)
-        meta_hint: Dict[str, Any] = {
-            "date": (item.get("creation_date") or "")[:10],
-            "aspect_ratio": round(float(item.get("aspect_ratio") or 1.0), 3),
-            "is_favorite": bool(item.get("is_favorite")),
-            "prior_caption": item.get("caption") or "",
-            "prior_tags": (item.get("scene_tags") or [])[:6],
-            "prior_aesthetic": item.get("aesthetic_score"),
-        }
-        if is_subj and SUBJECT_NAME:
-            meta_hint["milestone_subject"] = SUBJECT_NAME
-        payload = {
+        meta_hint = build_vision_meta_hint(item)
+        payload: Dict[str, Any] = {
             "model": model,
-            "store": False,
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": AMBIENT_SYSTEM_PROMPT},
                 {
                     "role": "user",
                     "content": [
-                        {
-                            "type": "text",
-                            "text": (
-                                "Evaluate this candidate photo for the ambient frame and return valid JSON only "
-                                "(ambient_safe, frame_score, channels, focal_xy, color_palette, visual_theme, display_caption). "
-                                f"Metadata JSON: {json.dumps(meta_hint)}"
-                            ),
-                        },
+                        {"type": "text", "text": build_vision_user_prompt(meta_hint)},
                         {
                             "type": "image_url",
                             "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "low"},
@@ -413,6 +482,8 @@ class LocalGateway:
                 },
             ],
         }
+        if self.backend == "openai":
+            payload["store"] = False
         resp = self.post_json("/chat/completions", payload)
         usage = resp.get("usage") or {}
         with self.lock:
@@ -420,20 +491,31 @@ class LocalGateway:
             self.usage_stats["vision_prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
             self.usage_stats["vision_completion_tokens"] += int(usage.get("completion_tokens") or 0)
         content = resp["choices"][0]["message"]["content"]
-        parsed = json.loads(content)
+        parsed = parse_json_object(content)
         parsed["_usage"] = {
             "prompt_tokens": int(usage.get("prompt_tokens") or 0),
             "completion_tokens": int(usage.get("completion_tokens") or 0),
         }
         return parsed
 
-    def embed_texts(self, texts: List[str], model: str = EMBEDDING_MODEL, batch_size: int = 64) -> np.ndarray:
+    def embed_texts(
+        self,
+        texts: List[str],
+        model: str = EMBEDDING_MODEL,
+        batch_size: int = 64,
+        default_dim: int = EMBEDDING_DIMENSIONS,
+    ) -> np.ndarray:
         if not texts:
-            return np.empty((0, EMBEDDING_DIMENSIONS), dtype=np.float32)
+            return np.empty((0, default_dim), dtype=np.float32)
         all_vecs = []
         for start in range(0, len(texts), batch_size):
             chunk = texts[start : start + batch_size]
-            resp = self.post_json("/embeddings", {"model": model, "input": chunk})
+            resp = self.post_json(
+                "/embeddings",
+                {"model": model, "input": chunk},
+                base_url=self.embed_base_url,
+                token=self.embed_token,
+            )
             usage = resp.get("usage") or {}
             with self.lock:
                 self.usage_stats["embedding_calls"] += 1
@@ -1229,11 +1311,17 @@ def build_slide_embedding_doc(slide: Dict[str, Any]) -> str:
     )
 
 
-def write_slide_vectors(path: Path, slide_ids: List[str], by_id: dict) -> int:
+def write_slide_vectors(
+    path: Path,
+    slide_ids: List[str],
+    by_id: dict,
+    *,
+    default_dim: int = EMBEDDING_DIMENSIONS,
+) -> int:
     indexed = [sid for sid in slide_ids if sid in by_id]
     matrix = (
         np.stack([by_id[sid] for sid in indexed])
-        if indexed else np.empty((0, EMBEDDING_DIMENSIONS), dtype=np.float32)
+        if indexed else np.empty((0, default_dim), dtype=np.float32)
     )
     tmp = path.with_suffix(".tmp.npz")
     np.savez_compressed(tmp, ids=np.array(indexed, dtype=str), vectors=matrix)
@@ -1241,28 +1329,305 @@ def write_slide_vectors(path: Path, slide_ids: List[str], by_id: dict) -> int:
     return len(indexed)
 
 
-def index_album_slides(gateway: LocalGateway, out_dir: Path, slides: List[Dict[str, Any]]) -> int:
+def index_album_slides(
+    gateway: LocalGateway,
+    out_dir: Path,
+    slides: List[Dict[str, Any]],
+    *,
+    embed_model: str = EMBEDDING_MODEL,
+    allow_unavailable_endpoint: bool = False,
+) -> int:
     path = out_dir / "album_embeddings.npz"
     manifest_path = out_dir / "manifest.json"
     docs = {s["id"]: build_slide_embedding_doc(s) for s in slides}
-    vectors = {}
+    vectors: Dict[str, np.ndarray] = {}
     if path.exists() and manifest_path.exists():
-        previous = json.loads(manifest_path.read_text())["slides"]
-        reusable = {s["id"] for s in previous if docs.get(s["id"]) == build_slide_embedding_doc(s)}
-        with np.load(path, allow_pickle=False) as index:
-            for sid, vec in zip(index["ids"].tolist(), index["vectors"], strict=True):
-                if sid in reusable:
-                    vectors[sid] = vec
+        prev_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        prev_model = prev_manifest.get("embedding_model") or EMBEDDING_MODEL
+        if prev_model == embed_model:
+            previous = prev_manifest.get("slides") or []
+            reusable = {s["id"] for s in previous if docs.get(s["id"]) == build_slide_embedding_doc(s)}
+            with np.load(path, allow_pickle=False) as index:
+                for sid, vec in zip(index["ids"].tolist(), index["vectors"], strict=True):
+                    if sid in reusable:
+                        vectors[sid] = vec
     pending = [sid for sid in docs if sid not in vectors]
     for start in range(0, len(pending), 64):
         batch = pending[start : start + 64]
         try:
-            fresh = gateway.embed_texts([docs[sid] for sid in batch])
+            if embed_model == EMBEDDING_MODEL:
+                fresh = gateway.embed_texts([docs[sid] for sid in batch])
+            else:
+                fresh = gateway.embed_texts([docs[sid] for sid in batch], model=embed_model)
         except NoEmbeddingAccounts:
             print(f"[embeddings] Deferred {len(docs) - len(vectors)} slides: no eligible API account.", flush=True)
             break
+        except Exception as exc:
+            if allow_unavailable_endpoint:
+                print(f"[embeddings] Deferred {len(docs) - len(vectors)} slides: endpoint unavailable ({exc}).", flush=True)
+                break
+            raise
+        if fresh.ndim == 2 and fresh.shape[0] > 0:
+            fresh_dim = int(fresh.shape[1])
+            vectors = {sid: v for sid, v in vectors.items() if v.shape[0] == fresh_dim}
         vectors.update(zip(batch, fresh, strict=True))
-    return write_slide_vectors(path, list(docs), vectors)
+    dim = int(next(iter(vectors.values())).shape[0]) if vectors else EMBEDDING_DIMENSIONS
+    return write_slide_vectors(path, list(docs), vectors, default_dim=dim)
+
+
+def _normalize_unit_vec(raw_vec: Any) -> Optional[np.ndarray]:
+    if not isinstance(raw_vec, (list, tuple, np.ndarray)) or len(raw_vec) == 0:
+        return None
+    arr = np.asarray(raw_vec, dtype=np.float32)
+    if arr.ndim != 1 or not np.all(np.isfinite(arr)):
+        return None
+    norm = float(np.linalg.norm(arr))
+    if norm <= 0.0:
+        return None
+    return arr / norm
+
+
+def export_curation_batch(
+    candidates: List[Dict[str, Any]],
+    source_catalog_count: int,
+    batch_path: Path,
+    cache_path: Path,
+    *,
+    vision_model: str,
+    embed_model: str,
+) -> Dict[str, Any]:
+    """Export filtered candidates + 640px thumbnails into a self-contained Colab GPU batch JSON."""
+    cache: Dict[str, Dict[str, Any]] = {}
+    if cache_path.is_file():
+        try:
+            cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            cache = {}
+
+    exported_candidates: List[Dict[str, Any]] = []
+    cached_hits = 0
+    for item in candidates:
+        lid = item["local_id"]
+        dhash = item.get("dhash_hex") or ""
+        ck = f"{vision_model}::{lid}::{dhash}"
+        cached_vis = normalize_vision_result(item, cache[ck]) if ck in cache else None
+        if cached_vis is not None:
+            cached_hits += 1
+        meta_hint = build_vision_meta_hint(item)
+        b64 = base64.b64encode(Path(item["thumb_path"]).read_bytes()).decode("ascii")
+        exported_candidates.append(
+            {
+                "local_id": lid,
+                "dhash_hex": dhash,
+                "creation_date": item.get("creation_date"),
+                "aspect_ratio": round(float(item.get("aspect_ratio") or 1.0), 4),
+                "is_favorite": bool(item.get("is_favorite")),
+                "caption": item.get("caption") or "",
+                "scene_tags": list(item.get("scene_tags") or []),
+                "aesthetic_score": item.get("aesthetic_score"),
+                "meta_hint": meta_hint,
+                "user_prompt": build_vision_user_prompt(meta_hint),
+                "thumb_jpeg_b64": b64,
+                "cached_vision": cached_vis,
+            }
+        )
+
+    batch_payload = {
+        "format": BATCH_FORMAT_V1,
+        "schema_version": 1,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "vision_model": vision_model,
+        "embedding_model": embed_model,
+        "system_prompt": AMBIENT_SYSTEM_PROMPT,
+        "source_catalog_count": source_catalog_count,
+        "candidate_count": len(exported_candidates),
+        "cached_vision_count": cached_hits,
+        "uncached_vision_count": len(exported_candidates) - cached_hits,
+        "candidates": exported_candidates,
+    }
+    batch_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = batch_path.with_suffix(batch_path.suffix + ".tmp")
+    tmp.write_text(json.dumps(batch_payload, indent=2), encoding="utf-8")
+    tmp.replace(batch_path)
+    return {
+        "batch_path": str(batch_path),
+        "format": BATCH_FORMAT_V1,
+        "source_catalog_count": source_catalog_count,
+        "candidate_count": len(exported_candidates),
+        "cached_vision_count": cached_hits,
+        "uncached_vision_count": len(exported_candidates) - cached_hits,
+        "vision_model": vision_model,
+        "embedding_model": embed_model,
+    }
+
+
+def load_imported_curation_results(
+    results_path: Path,
+    candidates: List[Dict[str, Any]],
+    cache_path: Path,
+    *,
+    fallback_vision_model: str,
+    fallback_embed_model: str,
+) -> Dict[str, Any]:
+    """Validate an offline Colab GPU results JSON, update ambient_vision_cache.json, and extract embeddings."""
+    if not results_path.is_file():
+        raise FileNotFoundError(f"Colab results file not found: {results_path}")
+    payload = json.loads(results_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or payload.get("format") != RESULTS_FORMAT_V1:
+        raise ValueError(
+            f"Unsupported curation results format in {results_path}: expected {RESULTS_FORMAT_V1!r}, "
+            f"got {payload.get('format') if isinstance(payload, dict) else type(payload).__name__!r}"
+        )
+    raw_results = payload.get("results")
+    if not isinstance(raw_results, dict):
+        raise ValueError(f"Invalid {RESULTS_FORMAT_V1} payload in {results_path}: 'results' must be an object")
+
+    vision_model = str(payload.get("vision_model") or fallback_vision_model).strip() or fallback_vision_model
+    embed_model = str(payload.get("embedding_model") or fallback_embed_model).strip() or fallback_embed_model
+
+    cache: Dict[str, Dict[str, Any]] = {}
+    if cache_path.is_file():
+        try:
+            cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            cache = {}
+
+    vision_map: Dict[str, Dict[str, Any]] = {}
+    photo_embeddings: Dict[str, np.ndarray] = {}
+    inferred_dim: Optional[int] = None
+    imported_vision_count = 0
+    cached_hits = 0
+    cache_dirty = False
+
+    for item in candidates:
+        lid = item["local_id"]
+        dhash = item.get("dhash_hex") or ""
+        ck = f"{vision_model}::{lid}::{dhash}"
+        entry = raw_results.get(lid)
+        if isinstance(entry, dict):
+            entry_dhash = str(entry.get("dhash_hex") or "")
+            if entry_dhash and dhash and entry_dhash != dhash:
+                entry = None
+
+        if isinstance(entry, dict):
+            raw_vis = entry.get("vision") if isinstance(entry.get("vision"), dict) else entry
+            norm = normalize_vision_result(item, raw_vis)
+            vision_map[lid] = norm
+            if cache.get(ck) != norm:
+                cache[ck] = norm
+                cache_dirty = True
+            imported_vision_count += 1
+
+            vec = _normalize_unit_vec(entry.get("embedding"))
+            if vec is not None:
+                if inferred_dim is None:
+                    inferred_dim = int(vec.shape[0])
+                elif int(vec.shape[0]) != inferred_dim:
+                    raise ValueError(
+                        f"Inconsistent embedding dimension for {lid}: expected {inferred_dim}, got {vec.shape[0]}"
+                    )
+                photo_embeddings[lid] = vec
+        elif ck in cache:
+            vision_map[lid] = normalize_vision_result(item, cache[ck])
+            cached_hits += 1
+        else:
+            vision_map[lid] = normalize_vision_result(
+                item,
+                {"ambient_safe": False, "frame_score": 1.0, "channels": [], "display_caption": ""},
+            )
+
+    slide_embeddings: Dict[str, np.ndarray] = {}
+    raw_slide_embs = payload.get("slide_embeddings")
+    if isinstance(raw_slide_embs, dict):
+        for sid, raw_vec in raw_slide_embs.items():
+            vec = _normalize_unit_vec(raw_vec)
+            if vec is None:
+                continue
+            if inferred_dim is None:
+                inferred_dim = int(vec.shape[0])
+            elif int(vec.shape[0]) != inferred_dim:
+                raise ValueError(
+                    f"Inconsistent slide embedding dimension for {sid}: expected {inferred_dim}, got {vec.shape[0]}"
+                )
+            slide_embeddings[str(sid)] = vec
+
+    if cache_dirty:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(cache, indent=2, sort_keys=True), encoding="utf-8")
+        tmp.replace(cache_path)
+
+    declared_dim = payload.get("embedding_dimensions")
+    dim = int(inferred_dim or (int(declared_dim) if isinstance(declared_dim, int) and declared_dim > 0 else EMBEDDING_DIMENSIONS))
+    return {
+        "vision_model": vision_model,
+        "embedding_model": embed_model,
+        "embedding_dimensions": dim,
+        "vision_map": vision_map,
+        "photo_embeddings": photo_embeddings,
+        "slide_embeddings": slide_embeddings,
+        "imported_vision_count": imported_vision_count,
+        "vision_cached_hits": cached_hits,
+    }
+
+
+def index_slides_from_imported_results(
+    out_dir: Path,
+    slides: List[Dict[str, Any]],
+    single_records: List[Dict[str, Any]],
+    photo_embeddings: Dict[str, np.ndarray],
+    slide_embeddings: Dict[str, np.ndarray],
+    *,
+    embed_model: str,
+    default_dim: int,
+) -> Tuple[int, int]:
+    """Write album_embeddings.npz from offline Colab vectors (reusing valid prior vectors & synthesizing diptychs)."""
+    path = out_dir / "album_embeddings.npz"
+    manifest_path = out_dir / "manifest.json"
+    docs = {s["id"]: build_slide_embedding_doc(s) for s in slides}
+    lid_by_pid = {rec["id"]: rec["local_id"] for rec in single_records}
+    vectors: Dict[str, np.ndarray] = {}
+
+    if path.exists() and manifest_path.exists():
+        prev_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        prev_model = prev_manifest.get("embedding_model") or EMBEDDING_MODEL
+        if prev_model == embed_model:
+            reusable = {
+                s["id"]
+                for s in (prev_manifest.get("slides") or [])
+                if docs.get(s["id"]) == build_slide_embedding_doc(s)
+            }
+            with np.load(path, allow_pickle=False) as index:
+                for sid, vec in zip(index["ids"].tolist(), index["vectors"], strict=True):
+                    if sid in reusable and (not default_dim or vec.shape[0] == default_dim):
+                        vectors[sid] = vec.astype(np.float32)
+
+    for slide in slides:
+        sid = slide["id"]
+        if sid in slide_embeddings:
+            vectors[sid] = slide_embeddings[sid]
+            continue
+        if slide.get("kind") == "single":
+            lid = lid_by_pid.get(slide.get("photo_id") or sid)
+            if lid and lid in photo_embeddings:
+                vectors[sid] = photo_embeddings[lid]
+        elif slide.get("kind") == "diptych":
+            members = slide.get("member_ids") or []
+            member_vecs = [
+                photo_embeddings[lid_by_pid[mid]]
+                for mid in members
+                if mid in lid_by_pid and lid_by_pid[mid] in photo_embeddings
+            ]
+            if len(member_vecs) == len(members) and member_vecs:
+                combined = np.sum(np.stack(member_vecs), axis=0)
+                norm = float(np.linalg.norm(combined))
+                if norm > 0.0:
+                    vectors[sid] = (combined / norm).astype(np.float32)
+
+    actual_dim = int(next(iter(vectors.values())).shape[0]) if vectors else int(default_dim)
+    vectors = {sid: v for sid, v in vectors.items() if v.shape[0] == actual_dim}
+    count = write_slide_vectors(path, list(docs), vectors, default_dim=actual_dim)
+    return count, actual_dim
 
 
 def interleave_slides_for_frame(slides: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1474,12 +1839,106 @@ def upgrade_originals_in_place(
     return len(upgraded_ids)
 
 
+def resolve_backend_config(args: argparse.Namespace) -> Dict[str, Any]:
+    export_batch = getattr(args, "export_batch", None)
+    import_results = getattr(args, "import_results", None)
+    raw_backend = getattr(args, "backend", None) or os.environ.get("ECHOFRAME_BACKEND") or PROFILE.get("backend")
+    if raw_backend:
+        backend = str(raw_backend).strip().lower()
+    elif export_batch is not None or import_results is not None:
+        backend = "colab"
+    else:
+        backend = "openai"
+
+    explicit_embed_url = getattr(args, "embed_base_url", None) or os.environ.get("EMBED_BASE_URL")
+    if backend == "colab":
+        vision_base_url = (
+            getattr(args, "vision_base_url", None)
+            or getattr(args, "gateway", None)
+            or os.environ.get("COLAB_BASE_URL")
+            or os.environ.get("VISION_BASE_URL")
+            or PROFILE.get("colab_base_url")
+            or DEFAULT_COLAB_GATEWAY
+        )
+        embed_base_url = (
+            explicit_embed_url
+            or os.environ.get("COLAB_EMBED_BASE_URL")
+            or PROFILE.get("embed_base_url")
+            or vision_base_url
+        )
+        vision_model = (
+            getattr(args, "model", None)
+            or os.environ.get("VISION_MODEL")
+            or os.environ.get("COLAB_VISION_MODEL")
+            or PROFILE.get("colab_vision_model")
+            or DEFAULT_COLAB_VISION_MODEL
+        )
+        embed_model = (
+            getattr(args, "embed_model", None)
+            or os.environ.get("EMBED_MODEL")
+            or os.environ.get("COLAB_EMBED_MODEL")
+            or PROFILE.get("colab_embed_model")
+            or DEFAULT_COLAB_EMBED_MODEL
+        )
+        api_key = getattr(args, "api_key", None)
+        if api_key is None:
+            api_key = (
+                os.environ.get("COLAB_API_KEY")
+                or PROFILE.get("colab_api_key")
+                or os.environ.get("OPENAI_API_KEY")
+                or PROFILE.get("openai_api_key")
+                or ""
+            )
+        workers = getattr(args, "workers", None) or 8
+    else:
+        vision_base_url = (
+            getattr(args, "vision_base_url", None)
+            or getattr(args, "gateway", None)
+            or os.environ.get("VISION_BASE_URL")
+            or os.environ.get("OPENAI_BASE_URL")
+            or PROFILE.get("openai_base_url")
+            or DEFAULT_GATEWAY
+        )
+        embed_base_url = explicit_embed_url or PROFILE.get("embed_base_url") or vision_base_url
+        vision_model = (
+            getattr(args, "model", None)
+            or os.environ.get("VISION_MODEL")
+            or PROFILE.get("vision_model")
+            or DEFAULT_VISION_MODEL
+        )
+        embed_model = (
+            getattr(args, "embed_model", None)
+            or os.environ.get("EMBED_MODEL")
+            or PROFILE.get("embed_model")
+            or EMBEDDING_MODEL
+        )
+        api_key = getattr(args, "api_key", None)
+        if api_key is None:
+            api_key = os.environ.get("OPENAI_API_KEY") or PROFILE.get("openai_api_key") or ""
+        workers = getattr(args, "workers", None) or 28
+
+    return {
+        "backend": backend,
+        "vision_base_url": str(vision_base_url),
+        "embed_base_url": str(embed_base_url),
+        "explicit_embed_url": bool(explicit_embed_url),
+        "vision_model": str(vision_model),
+        "embed_model": str(embed_model),
+        "api_key": str(api_key),
+        "workers": int(workers),
+    }
+
+
 def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     if args.upgrade_originals:
         count = upgrade_originals_in_place(args.out_dir, args.usb_originals, args.usb_daemon_dir)
         return {"upgraded": count}
 
     t_start = time.time()
+    cfg = resolve_backend_config(args)
+    export_batch_path: Optional[Path] = getattr(args, "export_batch", None)
+    import_results_path: Optional[Path] = getattr(args, "import_results", None)
+
     source_dir = getattr(args, "source_dir", None)
     if source_dir is not None:
         raw_items = scan_photo_folder(Path(source_dir), args.out_dir.parent / "folder_thumbs")
@@ -1490,14 +1949,56 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     candidates = filter_candidates(raw_items, limit=args.limit)
     print(f"[stage 1] Filtered {len(raw_items)} catalog assets -> {len(candidates)} still-image candidates", flush=True)
 
-    gateway = LocalGateway(base_url=args.gateway)
-    vision_map = run_ambient_vision_pass(
-        gateway=gateway,
-        candidates=candidates,
-        cache_path=args.cache,
-        model=args.model,
-        workers=args.workers,
+    if export_batch_path is not None:
+        batch_summary = export_curation_batch(
+            candidates=candidates,
+            source_catalog_count=len(raw_items),
+            batch_path=Path(export_batch_path),
+            cache_path=args.cache,
+            vision_model=cfg["vision_model"],
+            embed_model=cfg["embed_model"],
+        )
+        print(
+            f"[batch-export] Wrote {batch_summary['candidate_count']} candidates "
+            f"({batch_summary['uncached_vision_count']} uncached, {batch_summary['cached_vision_count']} cached) -> {batch_summary['batch_path']}",
+            flush=True,
+        )
+        print(json.dumps(batch_summary, indent=2), flush=True)
+        return batch_summary
+
+    gateway = LocalGateway(
+        base_url=cfg["vision_base_url"],
+        token=cfg["api_key"],
+        embed_base_url=cfg["embed_base_url"],
+        embed_token=cfg["api_key"],
+        backend=cfg["backend"],
     )
+    imported_bundle: Optional[Dict[str, Any]] = None
+    if import_results_path is not None:
+        imported_bundle = load_imported_curation_results(
+            results_path=Path(import_results_path),
+            candidates=candidates,
+            cache_path=args.cache,
+            fallback_vision_model=cfg["vision_model"],
+            fallback_embed_model=cfg["embed_model"],
+        )
+        vision_map = imported_bundle["vision_map"]
+        cfg["vision_model"] = imported_bundle["vision_model"]
+        cfg["embed_model"] = imported_bundle["embedding_model"]
+        gateway.usage_stats["vision_cached_hits"] = imported_bundle["vision_cached_hits"]
+        print(
+            f"[import] Loaded {imported_bundle['imported_vision_count']} GPU vision scores "
+            f"(+{imported_bundle['vision_cached_hits']} cached) from {import_results_path}",
+            flush=True,
+        )
+    else:
+        vision_map = run_ambient_vision_pass(
+            gateway=gateway,
+            candidates=candidates,
+            cache_path=args.cache,
+            model=cfg["vision_model"],
+            workers=cfg["workers"],
+        )
 
     safe_total = sum(1 for v in vision_map.values() if v.get("ambient_safe"))
     print(f"[stage 2] Ambient safety gate passed {safe_total} / {len(candidates)} candidates", flush=True)
@@ -1661,10 +2162,33 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
 
     sequenced_slides = interleave_slides_for_frame(frame_slides_raw)
 
-    # Stage 6: Build OpenAI Semantic Search Embeddings (`text-embedding-3-large`)
-    print(f"[stage 6] Computing text-embedding-3-large vectors for {len(sequenced_slides)} slides...", flush=True)
+    # Stage 6: Build Semantic Search Embeddings
     embeddings_path = out_dir / "album_embeddings.npz"
-    indexed_count = index_album_slides(gateway, out_dir, sequenced_slides)
+    if imported_bundle is not None:
+        print(
+            f"[stage 6] Indexing {len(sequenced_slides)} slides from offline {cfg['embed_model']} vectors...",
+            flush=True,
+        )
+        indexed_count, embed_dim = index_slides_from_imported_results(
+            out_dir=out_dir,
+            slides=sequenced_slides,
+            single_records=single_records,
+            photo_embeddings=imported_bundle["photo_embeddings"],
+            slide_embeddings=imported_bundle["slide_embeddings"],
+            embed_model=cfg["embed_model"],
+            default_dim=imported_bundle["embedding_dimensions"],
+        )
+    else:
+        print(f"[stage 6] Computing {cfg['embed_model']} vectors for {len(sequenced_slides)} slides...", flush=True)
+        indexed_count = index_album_slides(
+            gateway,
+            out_dir,
+            sequenced_slides,
+            embed_model=cfg["embed_model"],
+            allow_unavailable_endpoint=(cfg["backend"] == "colab" and not cfg["explicit_embed_url"]),
+        )
+        with np.load(embeddings_path, allow_pickle=False) as emb_npz:
+            embed_dim = int(emb_npz["vectors"].shape[1]) if emb_npz["vectors"].ndim == 2 else EMBEDDING_DIMENSIONS
 
     # Compute total vision tokens across entire cache + fresh calls for transparent reporting
     full_cache = json.loads(args.cache.read_text(encoding="utf-8")) if args.cache.is_file() else {}
@@ -1700,12 +2224,20 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     manifest = {
         "version": 2,
         "generated_at": datetime.now(timezone.utc).isoformat(),
+        "curation_backend": cfg["backend"],
+        "vision_model": cfg["vision_model"],
+        "embedding_model": cfg["embed_model"],
+        "embedding_dimensions": embed_dim,
         "source_catalog_count": len(raw_items),
         "candidate_evaluated_count": len(candidates),
         "ambient_safe_count": safe_total,
         "usb_bridge_live_during_export": bridge_live,
         "channels": channel_defs,
         "stats": {
+            "curation_backend": cfg["backend"],
+            "vision_model": cfg["vision_model"],
+            "embedding_model": cfg["embed_model"],
+            "embedding_dimensions": embed_dim,
             "curated_photos": len(clean_photos),
             "diptych_slides": len(diptych_slides),
             "total_searchable_slides": len(sequenced_slides),
@@ -1743,13 +2275,61 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
     parser.add_argument("--usb-daemon-dir", type=Path, default=DEFAULT_USB_DAEMON)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
     parser.add_argument("--cache", type=Path, default=DEFAULT_VISION_CACHE)
-    parser.add_argument("--gateway", default=DEFAULT_GATEWAY, help="API endpoint (OPENAI_BASE_URL, default: %(default)s)")
-    parser.add_argument("--model", default=DEFAULT_VISION_MODEL, help="Vision model (VISION_MODEL, default: %(default)s)")
-    parser.add_argument("--workers", type=int, default=28)
+    parser.add_argument(
+        "--backend",
+        choices=("openai", "colab"),
+        default=None,
+        help="Curation backend: 'openai' or zero-API-key 'colab' open-weights GPU (default: openai)",
+    )
+    parser.add_argument(
+        "--gateway",
+        default=None,
+        help=f"API base URL (OPENAI_BASE_URL, default: {DEFAULT_GATEWAY} for openai, {DEFAULT_COLAB_GATEWAY} for colab)",
+    )
+    parser.add_argument(
+        "--vision-base-url",
+        default=None,
+        help="OpenAI-compatible /chat/completions base URL override (VISION_BASE_URL / COLAB_BASE_URL)",
+    )
+    parser.add_argument(
+        "--embed-base-url",
+        default=None,
+        help="OpenAI-compatible /embeddings base URL override (EMBED_BASE_URL; defaults to vision base URL)",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help=f"Vision model (VISION_MODEL, default: {DEFAULT_VISION_MODEL} for openai, {DEFAULT_COLAB_VISION_MODEL} for colab)",
+    )
+    parser.add_argument(
+        "--embed-model",
+        default=None,
+        help=f"Embedding model (EMBED_MODEL, default: {EMBEDDING_MODEL} for openai, {DEFAULT_COLAB_EMBED_MODEL} for colab)",
+    )
+    parser.add_argument(
+        "--api-key",
+        default=None,
+        help="Optional Bearer token for OpenAI or authenticated Colab tunnel (COLAB_API_KEY / OPENAI_API_KEY)",
+    )
+    parser.add_argument(
+        "--export-batch",
+        type=Path,
+        default=None,
+        help="Export filtered 640px candidates to a self-contained Colab GPU batch JSON (zero API keys)",
+    )
+    parser.add_argument(
+        "--import-results",
+        type=Path,
+        default=None,
+        help="Import Colab GPU vision + embedding results JSON and render album locally (zero API keys)",
+    )
+    parser.add_argument("--workers", type=int, default=None, help="Concurrent vision workers (default: 28 for openai, 8 for colab)")
     parser.add_argument("--target-count", type=int, default=None, help="Optional cap on curated photos (default: every photo passing the quality gate)")
     parser.add_argument("--limit", type=int, default=None, help="Optional candidate limit for smoke test")
     parser.add_argument("--upgrade-originals", action="store_true", help="Upgrade thumb_640 photos to full_2048 via live USBCameraBridge")
     args = parser.parse_args(argv)
+    if args.export_batch is not None and args.import_results is not None:
+        parser.error("--export-batch and --import-results cannot be used together")
     if PROFILE_ERROR:
         parser.error(PROFILE_ERROR)
     run_pipeline(args)

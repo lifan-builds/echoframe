@@ -15,11 +15,19 @@ from urllib.error import HTTPError
 import numpy as np
 from PIL import Image, ImageFilter
 
+import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
+import threading
+
 from echoframe.extract_iphone_album import (
+    BATCH_FORMAT_V1, DEFAULT_COLAB_EMBED_MODEL, DEFAULT_COLAB_GATEWAY, DEFAULT_COLAB_VISION_MODEL,
+    DEFAULT_GATEWAY, DEFAULT_VISION_MODEL, EMBEDDING_MODEL, RESULTS_FORMAT_V1,
     LocalGateway, NoEmbeddingAccounts, compute_sharpness_p99, index_album_slides,
-    normalize_vision_result, pair_portrait_diptychs, passes_technical_quality, probe_image_dimensions,
-    render_diptych_jpeg, run_pipeline, scan_photo_folder, select_curated_winners,
-    transcode_to_srgb_jpeg, upgrade_originals_in_place,
+    load_imported_curation_results, main as curate_main, normalize_vision_result,
+    pair_portrait_diptychs, parse_json_object, passes_technical_quality, probe_image_dimensions,
+    render_diptych_jpeg, resolve_backend_config, run_pipeline, scan_photo_folder,
+    select_curated_winners, transcode_to_srgb_jpeg, upgrade_originals_in_place,
 )
 
 
@@ -332,6 +340,400 @@ class CurationTests(unittest.TestCase):
             default = [s for s in manifest["slides"] if s["in_default_frame"]]
             self.assertCountEqual([(s["kind"], s["orientation"]) for s in default],
                                   [("single", "landscape"), ("diptych", "landscape")])
+
+    def test_colab_backend_defaults_and_openai_backwards_compatibility(self):
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k not in {
+                "OPENAI_API_KEY", "OPENAI_BASE_URL", "VISION_BASE_URL", "EMBED_BASE_URL",
+                "COLAB_BASE_URL", "COLAB_API_KEY", "VISION_MODEL", "EMBED_MODEL", "ECHOFRAME_BACKEND",
+            }
+        }
+        with patch.dict(os.environ, clean_env, clear=True):
+            openai_cfg = resolve_backend_config(Namespace())
+            self.assertEqual(openai_cfg["backend"], "openai")
+            self.assertEqual(openai_cfg["vision_base_url"], "https://api.openai.com/v1")
+            self.assertEqual(openai_cfg["embed_base_url"], "https://api.openai.com/v1")
+            self.assertEqual(openai_cfg["vision_model"], "gpt-4.1-mini")
+            self.assertEqual(openai_cfg["embed_model"], EMBEDDING_MODEL)
+            self.assertEqual(openai_cfg["api_key"], "")
+            self.assertEqual(openai_cfg["workers"], 28)
+
+            colab_cfg = resolve_backend_config(Namespace(backend="colab"))
+            self.assertEqual(colab_cfg["backend"], "colab")
+            self.assertEqual(colab_cfg["vision_base_url"], DEFAULT_COLAB_GATEWAY)
+            self.assertEqual(colab_cfg["embed_base_url"], DEFAULT_COLAB_GATEWAY)
+            self.assertEqual(colab_cfg["vision_model"], DEFAULT_COLAB_VISION_MODEL)
+            self.assertEqual(colab_cfg["embed_model"], DEFAULT_COLAB_EMBED_MODEL)
+            self.assertEqual(colab_cfg["api_key"], "")
+            self.assertEqual(colab_cfg["workers"], 8)
+
+            split_cfg = resolve_backend_config(Namespace(
+                backend="colab",
+                vision_base_url="http://127.0.0.1:8001/v1",
+                embed_base_url="http://127.0.0.1:8002/v1",
+                model="Qwen/Qwen2.5-VL-3B-Instruct",
+                embed_model="google/siglip2-base-patch16-224",
+                workers=4,
+            ))
+            self.assertEqual(split_cfg["vision_base_url"], "http://127.0.0.1:8001/v1")
+            self.assertEqual(split_cfg["embed_base_url"], "http://127.0.0.1:8002/v1")
+            self.assertEqual(split_cfg["vision_model"], "Qwen/Qwen2.5-VL-3B-Instruct")
+            self.assertEqual(split_cfg["embed_model"], "google/siglip2-base-patch16-224")
+            self.assertEqual(split_cfg["workers"], 4)
+
+        self.assertEqual(
+            parse_json_object('```json\n{"ambient_safe": true, "frame_score": 8.9}\n```'),
+            {"ambient_safe": True, "frame_score": 8.9},
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            thumb = Path(tmp) / "thumb.jpg"
+            Image.new("RGB", (64, 64), "navy").save(thumb)
+            item = {"local_id": "a.jpg", "thumb_path": str(thumb), "creation_date": "2025-05-01T10:00:00Z"}
+            seen_requests = []
+
+            class FakeResp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self):
+                    return json.dumps({
+                        "choices": [{"message": {"content": '```json\n{"ambient_safe": true, "frame_score": 8.8}\n```'}}],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 25},
+                    }).encode("utf-8")
+
+            def fake_urlopen(req, timeout=0):
+                seen_requests.append((req.full_url, dict(req.header_items()), json.loads(req.data.decode("utf-8"))))
+                return FakeResp()
+
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                colab_gw = LocalGateway(base_url="http://127.0.0.1:8000/v1", token="", backend="colab")
+                out_colab = colab_gw.evaluate_ambient_photo(item, model="Qwen/Qwen2.5-VL-7B-Instruct")
+                openai_gw = LocalGateway(base_url=DEFAULT_GATEWAY, token="sk-test", backend="openai")
+                out_openai = openai_gw.evaluate_ambient_photo(item, model=DEFAULT_VISION_MODEL)
+
+            self.assertTrue(out_colab["ambient_safe"])
+            self.assertTrue(out_openai["ambient_safe"])
+            _, colab_headers, colab_body = seen_requests[0]
+            _, openai_headers, openai_body = seen_requests[1]
+            self.assertNotIn("Authorization", colab_headers)
+            self.assertNotIn("store", colab_body)
+            self.assertEqual(openai_headers.get("Authorization"), "Bearer sk-test")
+            self.assertIs(openai_body.get("store"), False)
+
+    def test_zero_api_key_live_colab_endpoint_vision_and_embeddings(self):
+        vision_calls, embed_calls = [], []
+
+        class VisionHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+                vision_calls.append((self.path, self.headers.get("Authorization"), body))
+                reply = {
+                    "choices": [{
+                        "message": {
+                            "content": (
+                                "```json\n"
+                                + json.dumps({
+                                    "ambient_safe": True,
+                                    "frame_score": 9.1,
+                                    "channels": ["featured", "travel_outdoors"],
+                                    "focal_xy": [0.46, 0.38],
+                                    "color_palette": "alpine_cool",
+                                    "visual_theme": "snow_mountain",
+                                    "display_caption": "Powder turn below pine crest",
+                                })
+                                + "\n```"
+                            )
+                        }
+                    }],
+                    "usage": {"prompt_tokens": 220, "completion_tokens": 48},
+                }
+                raw = json.dumps(reply).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        class EmbedHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+                embed_calls.append((self.path, self.headers.get("Authorization"), body))
+                inputs = body["input"]
+                data = []
+                for idx, text in enumerate(inputs):
+                    seed = int(hashlib.sha256(text.encode("utf-8")).hexdigest()[:8], 16)
+                    vec = np.random.default_rng(seed).normal(size=8).astype(np.float32).tolist()
+                    data.append({"index": idx, "embedding": vec})
+                raw = json.dumps({"data": data, "usage": {"total_tokens": 12 * len(inputs)}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        vis_srv = ThreadingHTTPServer(("127.0.0.1", 0), VisionHandler)
+        emb_srv = ThreadingHTTPServer(("127.0.0.1", 0), EmbedHandler)
+        t_vis = threading.Thread(target=vis_srv.serve_forever, daemon=True)
+        t_emb = threading.Thread(target=emb_srv.serve_forever, daemon=True)
+        t_vis.start()
+        t_emb.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                src = root / "photos_in"
+                src.mkdir()
+                rng = np.random.default_rng(77)
+                for idx, (w, h) in enumerate([(960, 1440), (960, 1440), (1440, 960)]):
+                    px = rng.integers(0, 256, (h // 4, w // 4), dtype=np.uint8)
+                    Image.fromarray(px).resize((w, h), Image.Resampling.NEAREST).save(src / f"img_{idx}.jpg", quality=95)
+
+                clean_env = {k: v for k, v in os.environ.items() if k not in {"OPENAI_API_KEY", "COLAB_API_KEY"}}
+                with patch.dict(os.environ, clean_env, clear=True):
+                    curate_main([
+                        "--source-dir", str(src),
+                        "--out-dir", str(root / "album"),
+                        "--cache", str(root / "cache.json"),
+                        "--usb-originals", str(root / "orig"),
+                        "--usb-daemon-dir", str(root / "daemon"),
+                        "--backend", "colab",
+                        "--vision-base-url", f"http://127.0.0.1:{vis_srv.server_port}/v1",
+                        "--embed-base-url", f"http://127.0.0.1:{emb_srv.server_port}/v1",
+                        "--workers", "2",
+                    ])
+
+                manifest = json.loads((root / "album" / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(manifest["curation_backend"], "colab")
+                self.assertEqual(manifest["vision_model"], DEFAULT_COLAB_VISION_MODEL)
+                self.assertEqual(manifest["embedding_model"], DEFAULT_COLAB_EMBED_MODEL)
+                self.assertEqual(manifest["embedding_dimensions"], 8)
+                self.assertEqual(manifest["stats"]["curated_photos"], 3)
+                self.assertEqual(manifest["stats"]["diptych_slides"], 1)
+                self.assertEqual(manifest["stats"]["indexed_slides"], 4)
+                self.assertEqual(len(vision_calls), 3)
+                self.assertTrue(all(auth is None and "store" not in body for _, auth, body in vision_calls))
+                self.assertEqual(embed_calls[0][2]["model"], DEFAULT_COLAB_EMBED_MODEL)
+
+                with np.load(root / "album" / "album_embeddings.npz", allow_pickle=False) as npz:
+                    self.assertEqual(npz["vectors"].shape, (4, 8))
+                    norms = np.linalg.norm(npz["vectors"], axis=1)
+                    np.testing.assert_allclose(norms, np.ones(4), atol=1e-5)
+        finally:
+            vis_srv.shutdown()
+            emb_srv.shutdown()
+            vis_srv.server_close()
+            emb_srv.server_close()
+
+    def test_offline_batch_export_and_import_roundtrip_with_resumable_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "iphone_export"
+            src.mkdir()
+            rng = np.random.default_rng(296)
+
+            # 2 sharp portraits (pair into diptych), 1 sharp landscape, 1 unsafe shot, 1 blurry shot
+            specs = [
+                ("01_left_portrait.jpg", (960, 1440), False),
+                ("02_right_portrait.jpg", (960, 1440), False),
+                ("03_landscape.jpg", (1600, 1000), False),
+                ("04_unsafe_receipt.jpg", (1600, 1000), False),
+                ("05_blurry.png", (1600, 1000), True),
+            ]
+            for idx, (fname, (w, h), make_blurry) in enumerate(specs):
+                if make_blurry:
+                    raw_soft = rng.integers(110, 145, (h // 16, w // 16, 3), dtype=np.uint8)
+                    im = Image.fromarray(raw_soft).resize((w, h), Image.Resampling.BICUBIC).filter(
+                        ImageFilter.GaussianBlur(14)
+                    )
+                    im.save(src / fname, format="PNG", compress_level=0)
+                else:
+                    px = rng.integers(0, 256, (h // 4, w // 4), dtype=np.uint8)
+                    Image.fromarray(px).resize((w, h), Image.Resampling.NEAREST).save(src / fname, quality=95)
+
+            batch_path = root / "colab_batch.json"
+            results_path = root / "colab_results.json"
+            cache_path = root / "cache.json"
+            album_dir = root / "album"
+            clean_env = {k: v for k, v in os.environ.items() if k not in {"OPENAI_API_KEY", "COLAB_API_KEY"}}
+
+            with patch.dict(os.environ, clean_env, clear=True), \
+                    patch("urllib.request.urlopen", side_effect=AssertionError("unexpected network call")):
+                curate_main([
+                    "--source-dir", str(src),
+                    "--out-dir", str(album_dir),
+                    "--cache", str(cache_path),
+                    "--export-batch", str(batch_path),
+                ])
+
+            batch = json.loads(batch_path.read_text(encoding="utf-8"))
+            self.assertEqual(batch["format"], BATCH_FORMAT_V1)
+            self.assertEqual(batch["vision_model"], DEFAULT_COLAB_VISION_MODEL)
+            self.assertEqual(batch["embedding_model"], DEFAULT_COLAB_EMBED_MODEL)
+            self.assertEqual(batch["candidate_count"], 5)
+            self.assertEqual(batch["uncached_vision_count"], 5)
+            for cand in batch["candidates"]:
+                raw_jpg = base64.b64decode(cand["thumb_jpeg_b64"])
+                with Image.open(io.BytesIO(raw_jpg)) as tim:
+                    self.assertLessEqual(max(tim.size), 640)
+
+            # Simulate Colab GPU notebook results (16-dim SigLIP2 vectors)
+            vec_l = np.eye(16, dtype=np.float32)[0]
+            vec_r = np.eye(16, dtype=np.float32)[1]
+            vec_land = np.eye(16, dtype=np.float32)[2]
+            gpu_results = {}
+            for cand in batch["candidates"]:
+                lid = cand["local_id"]
+                if "unsafe" in lid:
+                    gpu_results[lid] = {
+                        "dhash_hex": cand["dhash_hex"],
+                        "vision": {
+                            "ambient_safe": True,  # Even if VLM said true, EchoFrame safety regex catches 'receipt'
+                            "frame_score": 9.0,
+                            "channels": ["featured"],
+                            "focal_xy": [0.5, 0.5],
+                            "color_palette": "soft_neutral",
+                            "visual_theme": "paper_receipt",
+                            "display_caption": "Store receipt on counter",
+                        },
+                    }
+                else:
+                    emb = (
+                        vec_l.tolist() if lid.startswith("01_")
+                        else (vec_r.tolist() if lid.startswith("02_") else vec_land.tolist())
+                    )
+                    gpu_results[lid] = {
+                        "dhash_hex": cand["dhash_hex"],
+                        "vision": {
+                            "ambient_safe": True,
+                            "frame_score": 9.2,
+                            "channels": ["featured", "travel_outdoors"],
+                            "focal_xy": [0.35, 0.28],
+                            "color_palette": "alpine_cool",
+                            "visual_theme": "snow_mountain",
+                            "display_caption": f" crisp mountain ridge {lid[:2]}",
+                        },
+                        "embedding": emb,
+                    }
+
+            results_path.write_text(
+                json.dumps({
+                    "format": RESULTS_FORMAT_V1,
+                    "schema_version": 1,
+                    "vision_model": DEFAULT_COLAB_VISION_MODEL,
+                    "embedding_model": DEFAULT_COLAB_EMBED_MODEL,
+                    "embedding_dimensions": 16,
+                    "results": gpu_results,
+                }),
+                encoding="utf-8",
+            )
+
+            with patch.dict(os.environ, clean_env, clear=True), \
+                    patch("urllib.request.urlopen", side_effect=AssertionError("unexpected network call")):
+                curate_main([
+                    "--source-dir", str(src),
+                    "--out-dir", str(album_dir),
+                    "--cache", str(cache_path),
+                    "--usb-originals", str(root / "orig"),
+                    "--usb-daemon-dir", str(root / "daemon"),
+                    "--import-results", str(results_path),
+                ])
+
+            manifest = json.loads((album_dir / "manifest.json").read_text(encoding="utf-8"))
+            # 04_unsafe_receipt dropped by UNSAFE_TEXT_PATTERN; 05_blurry dropped by passes_technical_quality
+            self.assertEqual(manifest["stats"]["curated_photos"], 3)
+            self.assertEqual(manifest["stats"]["diptych_slides"], 1)
+            self.assertEqual(manifest["stats"]["indexed_slides"], 4)
+            self.assertEqual(manifest["embedding_dimensions"], 16)
+            for p in manifest["photos"]:
+                self.assertEqual(p["focal_xy"], [0.35, 0.28])
+
+            dip_slides = [s for s in manifest["slides"] if s["kind"] == "diptych"]
+            self.assertEqual(len(dip_slides), 1)
+            dip_id = dip_slides[0]["id"]
+            with Image.open(album_dir / dip_slides[0]["rel_path"]) as dip_im:
+                self.assertEqual(dip_im.size, (1920, 1200))
+
+            with np.load(album_dir / "album_embeddings.npz", allow_pickle=False) as npz:
+                ids = npz["ids"].tolist()
+                vecs = npz["vectors"]
+                self.assertEqual(vecs.shape, (4, 16))
+                dip_vec = vecs[ids.index(dip_id)]
+                expected_dip_vec = (vec_l + vec_r) / np.linalg.norm(vec_l + vec_r)
+                np.testing.assert_allclose(dip_vec, expected_dip_vec, atol=1e-5)
+
+            # Re-exporting batch hits ambient_vision_cache.json for all 5 items!
+            batch2_path = root / "colab_batch_2.json"
+            with patch.dict(os.environ, clean_env, clear=True), \
+                    patch("urllib.request.urlopen", side_effect=AssertionError("unexpected network call")):
+                curate_main([
+                    "--source-dir", str(src),
+                    "--out-dir", str(album_dir),
+                    "--cache", str(cache_path),
+                    "--export-batch", str(batch2_path),
+                ])
+            batch2 = json.loads(batch2_path.read_text(encoding="utf-8"))
+            self.assertEqual(batch2["cached_vision_count"], 5)
+            self.assertEqual(batch2["uncached_vision_count"], 0)
+
+    def test_import_validation_dhash_guard_and_model_switch_reindexing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad = root / "bad.json"
+            bad.write_text(json.dumps({"format": "wrong.v0", "results": {}}))
+            with self.assertRaises(ValueError):
+                load_imported_curation_results(
+                    bad, [], root / "cache.json",
+                    fallback_vision_model="m", fallback_embed_model="e",
+                )
+
+            stale = root / "stale.json"
+            stale.write_text(json.dumps({
+                "format": RESULTS_FORMAT_V1,
+                "results": {
+                    "p.jpg": {
+                        "dhash_hex": "ffffffffffffffff",
+                        "vision": {"ambient_safe": True, "frame_score": 9.5},
+                    }
+                },
+            }))
+            bundle = load_imported_curation_results(
+                stale,
+                [make_item("p.jpg", "2025-01-01", "0000000000000000")],
+                root / "cache.json",
+                fallback_vision_model="m",
+                fallback_embed_model="e",
+            )
+            self.assertFalse(bundle["vision_map"]["p.jpg"]["ambient_safe"])
+            self.assertEqual(bundle["imported_vision_count"], 0)
+
+            # Switching from 3072-dim OpenAI embeddings to 12-dim SigLIP2 embeddings replaces vectors cleanly
+            out = root / "album"
+            out.mkdir()
+            slides = [{"id": "s1", "display_caption": "Mountain"}, {"id": "s2", "display_caption": "Ocean"}]
+            (out / "manifest.json").write_text(json.dumps({"embedding_model": EMBEDDING_MODEL, "slides": slides}))
+            np.savez_compressed(
+                out / "album_embeddings.npz",
+                ids=np.array(["s1", "s2"]),
+                vectors=np.ones((2, 3072), dtype=np.float32),
+            )
+            siglip_client = Mock()
+            siglip_client.embed_texts.return_value = np.eye(2, 12, dtype=np.float32)
+            count = index_album_slides(
+                siglip_client, out, slides, embed_model="google/siglip2-so400m-patch14-384"
+            )
+            self.assertEqual(count, 2)
+            with np.load(out / "album_embeddings.npz", allow_pickle=False) as npz:
+                self.assertEqual(npz["vectors"].shape, (2, 12))
 
 
 if __name__ == "__main__":
