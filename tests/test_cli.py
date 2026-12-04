@@ -97,6 +97,9 @@ class AdCheckTests(unittest.TestCase):
         with mock.patch("echoframe.extract_iphone_album.main") as curate_main:
             cli.main(["curate", "--source-dir", "pics"])
         curate_main.assert_called_once_with(["--source-dir", "pics"], prog="echoframe curate")
+        with mock.patch("echoframe.demo.main", return_value=0) as demo_main:
+            self.assertEqual(cli.main(["demo", "--out-dir", "preview"]), 0)
+        demo_main.assert_called_once_with(["--out-dir", "preview"], prog="echoframe demo")
 
 
 if __name__ == "__main__":

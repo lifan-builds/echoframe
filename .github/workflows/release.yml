@@ -1,0 +1,179 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref or release tag to build and publish (default: current ref)"
+        required: false
+        type: string
+      dry_run:
+        description: "Verify tests and build sdist/wheel without publishing a release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.13"
+
+      - name: Verify release tag matches pyproject.toml
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REF: ${{ inputs.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          python3 - <<'PY'
+          import os, tomllib
+
+          with open("pyproject.toml", "rb") as f:
+              proj = tomllib.load(f)["project"]
+          pkg_name = proj["name"]
+          pkg_ver = proj["version"]
+          expected_tag = f"v{pkg_ver}"
+
+          event = os.environ["EVENT_NAME"]
+          dry_run = event == "workflow_dispatch" and os.environ.get("DRY_RUN", "").lower() == "true"
+          input_ref = os.environ.get("INPUT_REF", "").strip()
+          ref_type = os.environ.get("REF_TYPE", "")
+          ref_name = os.environ.get("REF_NAME", "")
+
+          if input_ref:
+              release_tag = input_ref if input_ref.startswith("v") else ""
+          elif ref_type == "tag":
+              release_tag = ref_name
+          else:
+              release_tag = ""
+
+          if not release_tag:
+              if dry_run:
+                  print(f"Dry run on {ref_type} {ref_name!r}; pyproject.toml is {pkg_name}=={pkg_ver}.")
+              else:
+                  raise SystemExit(
+                      f"Refusing to publish from non-tag ref {input_ref or ref_name!r}. "
+                      f"Push or dispatch tag {expected_tag}."
+                  )
+          elif release_tag != expected_tag:
+              raise SystemExit(
+                  f"Tag {release_tag!r} does not match pyproject.toml version {pkg_ver!r} (expected {expected_tag!r})."
+              )
+          else:
+              print(f"Verified tag {release_tag} matches {pkg_name}=={pkg_ver}.")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"release_tag={release_tag}\n")
+              out.write(f"should_publish={'false' if dry_run else 'true'}\n")
+          PY
+
+      - name: Install dependencies
+        run: uv sync --locked --group dev
+
+      - name: Run test suite
+        run: uv run --no-sync pytest -q
+
+      - name: CLI & demo smoke test
+        run: |
+          uv run --no-sync echoframe --help
+          uv run --no-sync echoframe --version
+          uv run --no-sync echoframe demo --out-dir /tmp/echoframe-release-demo --json
+          test -f /tmp/echoframe-release-demo/contact_sheet.html
+
+      - name: Build clean sdist and wheel
+        run: uv build
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "GitHub Release $RELEASE_TAG already exists; uploading dist assets with --clobber."
+            gh release upload "$RELEASE_TAG" dist/*.whl dist/*.tar.gz --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/*.whl dist/*.tar.gz --title "$RELEASE_TAG" --generate-notes
+          fi
+
+  publish-pypi:
+    needs: build-and-release
+    if: needs.build-and-release.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/echoframe/
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish distributions to PyPI via OIDC Trusted Publishing
+        id: pypi_publish
+        continue-on-error: true
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+      - name: Report PyPI Trusted Publishing status
+        env:
+          OUTCOME: ${{ steps.pypi_publish.outcome }}
+          RELEASE_TAG: ${{ needs.build-and-release.outputs.release_tag }}
+        run: |
+          if [ "$OUTCOME" = "success" ]; then
+            echo "Published echoframe $RELEASE_TAG to PyPI via OIDC Trusted Publishing." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            cat <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          ### PyPI Trusted Publishing Pending (GitHub Release Succeeded)
+
+          Clean sdist and wheel distributions were built, tested, and attached to the GitHub Release,
+          but PyPI OIDC Trusted Publishing did not complete.
+
+          To enable automated PyPI publishing:
+          1. Register or bind a PyPI Trusted Publisher / Pending Publisher at https://pypi.org/manage/account/publishing/
+             (note: `echoframe` on pypi.org is currently claimed by an unrelated package).
+          2. Configure:
+             - **Owner:** `lifan-builds`
+             - **Repository:** `echoframe`
+             - **Workflow:** `release.yml`
+             - **Environment:** `pypi`
+          3. Re-run this workflow via `workflow_dispatch` with the release tag.
+          EOF
+            echo "::warning::PyPI OIDC Trusted Publishing did not complete (pending-publisher not bound or package name conflict on pypi.org). GitHub Release assets were published cleanly."
+          fi

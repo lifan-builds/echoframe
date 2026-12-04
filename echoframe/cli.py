@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. EchoFrame; Section 7 attribution terms in ATTRIBUTION.md.
-"""EchoFrame command line: `echoframe ad-check | curate | export | update`.
+"""EchoFrame command line: `echoframe demo | ad-check | curate | export | update`.
 
 `data/` and `private/` are read from and written to the current directory.
 """
@@ -15,6 +15,12 @@ from importlib.metadata import version
 from typing import List, Optional
 
 ATTRIBUTION = "Based on EchoFrame by lifan-builds (https://github.com/lifan-builds/echoframe)"
+
+
+def demo(argv: List[str]) -> int:
+    from echoframe.demo import main
+
+    return main(argv, prog="echoframe demo")
 
 
 def ad_check(argv: List[str]) -> int:
@@ -111,6 +117,7 @@ def _maybe_print_tty_update_notice() -> None:
 
 
 COMMANDS = {
+    "demo": (demo, "Run a zero-hardware, zero-API-key local curation & 1920x1200 diptych preview"),
     "ad-check": (ad_check, "Verify Echo Show Juno ad-beacon DNS sinkholing (zero API keys)"),
     "curate": (curate, "AI-curate a photo folder or USB iPhone into 16:10 slides (OpenAI or $0 Colab GPU)"),
     "export": (export, "Export curated slides as an Amazon Photos upload bundle for Echo Show"),

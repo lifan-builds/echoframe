@@ -30,9 +30,23 @@ Even dedicated $200 Wi-Fi frames go stale because nobody keeps up with manually 
 
 ## Quick Start
 
-### 1. Run EchoFrame With `uvx` (No Clone)
+### 1. Try the Zero-Hardware, Zero-API-Key Demo (`uvx echoframe demo`)
 
-EchoFrame installs straight from GitHub (the `echoframe` name on PyPI belongs to an unrelated project, so always use `--from git+...`):
+Preview the real EchoFrame technical quality gates, safety filter, `64-bit dHash` burst deduplication, and `1920×1200` (`16:10`) museum-matte portrait diptych pairing locally—no iPhone, Echo Show, Apple Photos, or API key required:
+
+```bash
+uvx echoframe demo
+```
+
+*(Until PyPI package naming is resolved—`echoframe` on pypi.org currently belongs to an unrelated project—run straight from GitHub with `uvx`:)*
+
+```bash
+uvx --from git+https://github.com/lifan-builds/echoframe echoframe demo --open
+```
+
+`echoframe demo` synthesizes a 12-photo mini library (sharp landscapes, harmonious portrait pairs, plus a receipt, blurry frame, low-res thumbnail, and burst duplicate), runs the real curation/pairing pipeline, and writes curated slides + an interactive `contact_sheet.html` preview to a temporary folder (or pass `--out-dir ./demo-preview` and `--json`).
+
+To use all commands without cloning, add a shell alias:
 
 ```bash
 alias echoframe='uvx --from git+https://github.com/lifan-builds/echoframe echoframe'
@@ -126,7 +140,8 @@ uv run python -m echoframe.deploy_webos_tv --tv-ip <TV_IP>
 
 | Path | Description |
 | :--- | :--- |
-| `echoframe/cli.py` | `echoframe` console entrypoint: `ad-check`, `curate`, `export` |
+| `echoframe/cli.py` | `echoframe` console entrypoint: `demo`, `ad-check`, `curate`, `export`, `update` |
+| `echoframe/demo.py` | Zero-hardware, zero-API-key synthetic mini photo library, real curation/diptych pipeline run, and interactive `contact_sheet.html` preview |
 | `echoframe/extract_iphone_album.py` | AI Vision safety/aesthetic pass, temporal & `dHash` deduplication, `focal_xy` `1920×1200` portrait diptych renderer, and `text-embedding-3-large` indexer |
 | `echoframe/export_amazon_photos.py` | Lossless EXIF `DateTimeOriginal` injector, solo-portrait `16:10` gallery matter, and SHA-256 incremental delta exporter |
 | `echoframe/configure_alexa_ad_free.py` | Alexa `behaviors/automations` 3-hour Photo Frame scheduler, live preview trigger, and DNS sinkhole verifier |

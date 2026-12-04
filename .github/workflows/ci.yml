@@ -34,3 +34,5 @@ jobs:
         run: |
           uv run --no-sync echoframe --help
           uv run --no-sync echoframe --version
+          uv run --no-sync echoframe demo --out-dir /tmp/echoframe-ci-demo --json
+          test -f /tmp/echoframe-ci-demo/contact_sheet.html
