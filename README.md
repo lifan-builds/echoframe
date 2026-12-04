@@ -30,19 +30,15 @@ Even dedicated $200 Wi-Fi frames go stale because nobody keeps up with manually 
 
 ## Quick Start
 
-### 1. Try the Zero-Hardware, Zero-API-Key Demo (`uvx echoframe demo`)
+### 1. Try the Zero-Hardware, Zero-API-Key Demo
 
 Preview the real EchoFrame technical quality gates, safety filter, `64-bit dHash` burst deduplication, and `1920×1200` (`16:10`) museum-matte portrait diptych pairing locally—no iPhone, Echo Show, Apple Photos, or API key required:
 
 ```bash
-uvx echoframe demo
+uvx --from git+https://github.com/lifan-builds/echoframe echoframe demo
 ```
 
-*(Until PyPI package naming is resolved—`echoframe` on pypi.org currently belongs to an unrelated project—run straight from GitHub with `uvx`:)*
-
-```bash
-uvx --from git+https://github.com/lifan-builds/echoframe echoframe demo --open
-```
+*(Pass `--open` to launch the interactive `contact_sheet.html` preview in your browser automatically. Always include `--from git+...`—the `echoframe` name on PyPI currently belongs to an unrelated project.)*
 
 `echoframe demo` synthesizes a 12-photo mini library (sharp landscapes, harmonious portrait pairs, plus a receipt, blurry frame, low-res thumbnail, and burst duplicate), runs the real curation/pairing pipeline, and writes curated slides + an interactive `contact_sheet.html` preview to a temporary folder (or pass `--out-dir ./demo-preview` and `--json`).
 
