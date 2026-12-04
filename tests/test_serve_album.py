@@ -323,7 +323,7 @@ class CuratedAlbumServerTests(unittest.TestCase):
                 api_key="",
             )
             res = srv.semantic_search("cozy moment")
-            self.assertEqual(res["mode"], "openai_embeddings")
+            self.assertEqual(res["mode"], "colab_embeddings")
             self.assertEqual(res["results"][0]["id"], "p_001")
             self.assertEqual(seen_models[0], ("google/siglip2-so400m-patch14-384", None))
 
@@ -337,6 +337,106 @@ class CuratedAlbumServerTests(unittest.TestCase):
         finally:
             stub.shutdown()
             stub.server_close()
+
+    def test_api_key_isolation_and_siglip2_never_sent_to_openai(self):
+        import os
+        from unittest.mock import patch
+
+        # OPENAI_API_KEY must NEVER leak to an untrusted Colab/tunnel URL when COLAB_API_KEY is unset
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-super-secret"}, clear=True):
+            srv_colab = AlbumServer(
+                ("127.0.0.1", 0),
+                self.album,
+                gateway_url="https://tunnel.trycloudflare.com/v1",
+            )
+            try:
+                self.assertEqual(srv_colab.api_key, "")
+            finally:
+                srv_colab.server_close()
+
+        # COLAB_API_KEY must NEVER be sent to https://api.openai.com/v1
+        with patch.dict(os.environ, {"COLAB_API_KEY": "colab-secret"}, clear=True):
+            srv_openai = AlbumServer(
+                ("127.0.0.1", 0),
+                self.album,
+                gateway_url="https://api.openai.com/v1",
+            )
+            try:
+                self.assertEqual(srv_openai.api_key, "")
+            finally:
+                srv_openai.server_close()
+
+        # Explicit api_key is honored
+        with patch.dict(os.environ, {}, clear=True):
+            srv_explicit = AlbumServer(
+                ("127.0.0.1", 0),
+                self.album,
+                gateway_url="https://tunnel.trycloudflare.com/v1",
+                api_key="explicit-tunnel-key",
+            )
+            try:
+                self.assertEqual(srv_explicit.api_key, "explicit-tunnel-key")
+            finally:
+                srv_explicit.server_close()
+
+        # Colab SigLIP2 embedding_model must NOT be sent to api.openai.com/v1/embeddings
+        manifest_path = self.album / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["embedding_model"] = "google/siglip2-so400m-patch14-384"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        with (
+            patch.dict(os.environ, {"OPENAI_API_KEY": "sk-real-key"}, clear=True),
+            patch("echoframe.serve_album.urllib.request.urlopen", side_effect=AssertionError("must not call OpenAI with SigLIP2")),
+        ):
+            srv_guard = AlbumServer(
+                ("127.0.0.1", 0),
+                self.album,
+                gateway_url="https://api.openai.com/v1",
+            )
+            try:
+                self.assertEqual(srv_guard.api_key, "sk-real-key")
+                res = srv_guard.semantic_search("alpine ski")
+                self.assertEqual(res["mode"], "lexical_fallback")
+                self.assertEqual(res["results"][0]["id"], "d_001")
+            finally:
+                srv_guard.server_close()
+
+        # OpenAI model on api.openai.com returns mode='openai_embeddings' and sends OPENAI_API_KEY
+        manifest["embedding_model"] = "text-embedding-3-large"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        seen_headers = []
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({"data": [{"index": 0, "embedding": [0.0, 1.0, 0.0]}]}).encode("utf-8")
+
+        def fake_open(req, timeout=0):
+            seen_headers.append((req.full_url, dict(req.header_items())))
+            return _FakeResp()
+
+        with (
+            patch.dict(os.environ, {"OPENAI_API_KEY": "sk-real-key", "COLAB_API_KEY": "colab-wrong"}, clear=True),
+            patch("echoframe.serve_album.urllib.request.urlopen", side_effect=fake_open),
+        ):
+            srv_oa = AlbumServer(
+                ("127.0.0.1", 0),
+                self.album,
+                gateway_url="https://api.openai.com/v1",
+            )
+            try:
+                res = srv_oa.semantic_search("cozy moment")
+                self.assertEqual(res["mode"], "openai_embeddings")
+                self.assertEqual(res["results"][0]["id"], "p_001")
+                self.assertEqual(seen_headers[0][1].get("Authorization"), "Bearer sk-real-key")
+            finally:
+                srv_oa.server_close()
 
 
 if __name__ == "__main__":

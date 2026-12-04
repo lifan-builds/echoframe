@@ -735,6 +735,274 @@ class CurationTests(unittest.TestCase):
             with np.load(out / "album_embeddings.npz", allow_pickle=False) as npz:
                 self.assertEqual(npz["vectors"].shape, (2, 12))
 
+    def test_api_key_isolation_and_explicit_embed_url_env_and_profile(self):
+        from echoframe import extract_iphone_album as eia
+
+        # 1. Colab backend MUST NOT leak OPENAI_API_KEY when COLAB_API_KEY is unset
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-openai-secret"}, clear=True), \
+                patch.object(eia, "PROFILE", {}):
+            cfg = resolve_backend_config(Namespace(
+                backend="colab",
+                vision_base_url="https://tunnel.trycloudflare.com/v1",
+            ))
+            self.assertEqual(cfg["api_key"], "")
+            self.assertEqual(cfg["embed_api_key"], "")
+
+        # 2. OpenAI backend with --vision-base-url / --embed-base-url tunnel MUST NOT leak OPENAI_API_KEY
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-openai-secret"}, clear=True), \
+                patch.object(eia, "PROFILE", {}):
+            cfg_vis = resolve_backend_config(Namespace(
+                backend="openai",
+                vision_base_url="https://tunnel.trycloudflare.com/v1",
+            ))
+            self.assertEqual(cfg_vis["api_key"], "")
+            self.assertEqual(cfg_vis["embed_api_key"], "")
+
+            cfg_split = resolve_backend_config(Namespace(
+                backend="openai",
+                embed_base_url="https://embed-tunnel.trycloudflare.com/v1",
+            ))
+            self.assertEqual(cfg_split["api_key"], "sk-openai-secret")
+            self.assertEqual(cfg_split["embed_api_key"], "")
+
+        # 3. COLAB_API_KEY MUST NOT be sent to https://api.openai.com/v1
+        with patch.dict(os.environ, {"COLAB_API_KEY": "colab-only-secret"}, clear=True), \
+                patch.object(eia, "PROFILE", {}):
+            cfg_oa = resolve_backend_config(Namespace(
+                backend="colab",
+                vision_base_url="https://api.openai.com/v1",
+                embed_base_url="https://api.openai.com/v1",
+            ))
+            self.assertEqual(cfg_oa["api_key"], "")
+            self.assertEqual(cfg_oa["embed_api_key"], "")
+
+        # 4. COLAB_EMBED_BASE_URL and PROFILE['embed_base_url'] set explicit_embed_url=True
+        with patch.dict(os.environ, {"COLAB_EMBED_BASE_URL": "http://127.0.0.1:8002/v1"}, clear=True), \
+                patch.object(eia, "PROFILE", {}):
+            cfg_env = resolve_backend_config(Namespace(backend="colab"))
+            self.assertTrue(cfg_env["explicit_embed_url"])
+            self.assertEqual(cfg_env["embed_base_url"], "http://127.0.0.1:8002/v1")
+
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.object(eia, "PROFILE", {"embed_base_url": "http://127.0.0.1:8003/v1"}):
+            cfg_prof = resolve_backend_config(Namespace(backend="colab"))
+            self.assertTrue(cfg_prof["explicit_embed_url"])
+            self.assertEqual(cfg_prof["embed_base_url"], "http://127.0.0.1:8003/v1")
+
+    def test_import_preserves_cached_vision_when_omitted_or_none_and_warns_on_dhash_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_path = root / "ambient_vision_cache.json"
+            vmodel = "Qwen/Qwen2.5-VL-7B-Instruct"
+            item_omitted = make_item("a.jpg", "2025-01-01", "1111111111111111")
+            item_none = make_item("b.jpg", "2025-01-02", "2222222222222222")
+            item_mismatch = make_item("c.jpg", "2025-01-03", "3333333333333333")
+            cached_a = normalize_vision_result(item_omitted, vision(score=9.4))
+            cached_b = normalize_vision_result(item_none, vision(score=8.9))
+            cache_path.write_text(json.dumps({
+                f"{vmodel}::a.jpg::1111111111111111": cached_a,
+                f"{vmodel}::b.jpg::2222222222222222": cached_b,
+            }), encoding="utf-8")
+
+            vec_a = [1.0, 0.0, 0.0, 0.0]
+            vec_b = [0.0, 1.0, 0.0, 0.0]
+            results_path = root / "results.json"
+            results_path.write_text(json.dumps({
+                "format": RESULTS_FORMAT_V1,
+                "vision_model": vmodel,
+                "embedding_model": DEFAULT_COLAB_EMBED_MODEL,
+                "results": {
+                    "a.jpg": {"dhash_hex": "1111111111111111", "embedding": vec_a},
+                    "b.jpg": {"dhash_hex": "2222222222222222", "vision": None, "embedding": vec_b},
+                    "c.jpg": {"dhash_hex": "ffffffffffffffff", "vision": {"ambient_safe": True, "frame_score": 9.5}},
+                },
+            }), encoding="utf-8")
+
+            err_buf = io.StringIO()
+            with patch("sys.stderr", err_buf):
+                bundle = load_imported_curation_results(
+                    results_path,
+                    [item_omitted, item_none, item_mismatch],
+                    cache_path,
+                    fallback_vision_model=vmodel,
+                    fallback_embed_model=DEFAULT_COLAB_EMBED_MODEL,
+                )
+
+            self.assertTrue(bundle["vision_map"]["a.jpg"]["ambient_safe"])
+            self.assertEqual(bundle["vision_map"]["a.jpg"]["frame_score"], 9.4)
+            self.assertTrue(bundle["vision_map"]["b.jpg"]["ambient_safe"])
+            self.assertEqual(bundle["vision_map"]["b.jpg"]["frame_score"], 8.9)
+            self.assertIn("a.jpg", bundle["photo_embeddings"])
+            self.assertIn("b.jpg", bundle["photo_embeddings"])
+            self.assertEqual(bundle["vision_cached_hits"], 2)
+            self.assertEqual(bundle["dhash_mismatches"], ["c.jpg"])
+            self.assertIn("dHash mismatch", err_buf.getvalue())
+            # Cache entries remain intact
+            persisted = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertTrue(persisted[f"{vmodel}::a.jpg::1111111111111111"]["ambient_safe"])
+            self.assertTrue(persisted[f"{vmodel}::b.jpg::2222222222222222"]["ambient_safe"])
+
+    def test_concurrent_vision_checkpoint_writes_are_thread_safe(self):
+        from echoframe.extract_iphone_album import run_ambient_vision_pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_path = root / "ambient_vision_cache.json"
+            candidates = [
+                make_item(f"img_{i:03d}.jpg", "2025-06-01T10:00:00Z", f"{i:016x}")
+                for i in range(120)
+            ]
+
+            gw = LocalGateway(base_url="http://127.0.0.1:8000/v1", token="", backend="colab")
+            with patch.object(
+                gw,
+                "evaluate_ambient_photo",
+                side_effect=lambda item, model=None: {
+                    "ambient_safe": True,
+                    "frame_score": 8.8,
+                    "channels": ["featured"],
+                    "display_caption": f"Caption {item['local_id']}",
+                },
+            ):
+                results = run_ambient_vision_pass(gw, candidates, cache_path, model="test-vlm", workers=16)
+
+            self.assertEqual(len(results), 120)
+            saved = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(saved), 120)
+            leftovers = [p for p in root.iterdir() if p.name.endswith(".tmp")]
+            self.assertEqual(leftovers, [])
+
+    def test_offline_colab_embeddings_preserve_existing_dim_and_synthesize_diptych_from_reused_and_new(self):
+        from echoframe.extract_iphone_album import index_slides_from_imported_results
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            dim = 1152
+            vec_p1 = np.zeros(dim, dtype=np.float32)
+            vec_p1[0] = 1.0
+            vec_p2 = np.zeros(dim, dtype=np.float32)
+            vec_p2[1] = 1.0
+
+            single_records = [
+                {"id": "p1", "local_id": "left.jpg"},
+                {"id": "p2", "local_id": "right.jpg"},
+            ]
+            slides = [
+                {"id": "p1", "photo_id": "p1", "kind": "single", "display_caption": "Left portrait"},
+                {"id": "p2", "photo_id": "p2", "kind": "single", "display_caption": "Right portrait"},
+                {"id": "d1", "kind": "diptych", "member_ids": ["p1", "p2"], "display_caption": "Pair"},
+            ]
+            # Existing 1152-dim SigLIP2 index has p1 (unchanged), while p2 is newly imported
+            (out / "manifest.json").write_text(json.dumps({
+                "embedding_model": DEFAULT_COLAB_EMBED_MODEL,
+                "slides": [slides[0]],
+            }), encoding="utf-8")
+            np.savez_compressed(
+                out / "album_embeddings.npz",
+                ids=np.array(["p1"]),
+                vectors=np.stack([vec_p1]),
+            )
+
+            # Case 1: vision-only import (no new embeddings, default_dim=None) MUST preserve existing 1152-dim vectors
+            count_only_reuse, dim_reuse = index_slides_from_imported_results(
+                out_dir=out,
+                slides=[slides[0]],
+                single_records=[single_records[0]],
+                photo_embeddings={},
+                slide_embeddings={},
+                embed_model=DEFAULT_COLAB_EMBED_MODEL,
+                default_dim=None,
+            )
+            self.assertEqual(count_only_reuse, 1)
+            self.assertEqual(dim_reuse, dim)
+
+            # Case 2: diptych combines reused vectors['p1'] + newly imported photo_embeddings['right.jpg']
+            count_dip, dim_dip = index_slides_from_imported_results(
+                out_dir=out,
+                slides=slides,
+                single_records=single_records,
+                photo_embeddings={"right.jpg": vec_p2},
+                slide_embeddings={},
+                embed_model=DEFAULT_COLAB_EMBED_MODEL,
+                default_dim=None,
+            )
+            self.assertEqual(count_dip, 3)
+            self.assertEqual(dim_dip, dim)
+            with np.load(out / "album_embeddings.npz", allow_pickle=False) as npz:
+                ids = npz["ids"].tolist()
+                self.assertEqual(npz["vectors"].shape, (3, dim))
+                dip_vec = npz["vectors"][ids.index("d1")]
+                expected = (vec_p1 + vec_p2) / np.linalg.norm(vec_p1 + vec_p2)
+                np.testing.assert_allclose(dip_vec, expected, atol=1e-5)
+
+    def test_open_weights_vlm_list_typed_message_content_parses_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            thumb = Path(tmp) / "thumb.jpg"
+            Image.new("RGB", (64, 64), "navy").save(thumb)
+            item = {"local_id": "vlm.jpg", "thumb_path": str(thumb), "creation_date": "2025-05-01T10:00:00Z"}
+
+            class _ListContentResp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self):
+                    return json.dumps({
+                        "choices": [{
+                            "message": {
+                                "content": [
+                                    {"type": "text", "text": '```json\n{"ambient_safe": true, "frame_score": 9.1}\n```'},
+                                ]
+                            }
+                        }],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 12},
+                    }).encode("utf-8")
+
+            gw = LocalGateway(base_url="http://127.0.0.1:8000/v1", token="", backend="colab")
+            with patch("urllib.request.urlopen", return_value=_ListContentResp()):
+                parsed = gw.evaluate_ambient_photo(item, model="Qwen/Qwen2.5-VL-7B-Instruct")
+            self.assertTrue(parsed["ambient_safe"])
+            self.assertEqual(parsed["frame_score"], 9.1)
+
+    def test_probe_image_dimensions_without_sips_raises_oserror_not_file_not_found(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_heic = Path(tmp) / "IMG_1234.HEIC"
+            fake_heic.write_bytes(b"not-a-valid-pillow-image")
+            with patch("echoframe.extract_iphone_album.shutil.which", return_value=None):
+                with self.assertRaises(OSError) as ctx:
+                    probe_image_dimensions(fake_heic)
+            self.assertIsNot(type(ctx.exception), FileNotFoundError)
+
+    def test_select_curated_winners_returns_structured_rejections_and_modular_reexports(self):
+        from echoframe import colab_batch, diptych, extract_iphone_album, gateway_client
+
+        # Modular re-exports point to the exact extracted symbols
+        self.assertIs(extract_iphone_album.LocalGateway, gateway_client.LocalGateway)
+        self.assertIs(extract_iphone_album.render_diptych_jpeg, diptych.render_diptych_jpeg)
+        self.assertIs(extract_iphone_album.load_imported_curation_results, colab_batch.load_imported_curation_results)
+
+        sharp = make_item("sharp.jpg", "2025-01-01T10:00:00Z", "0000000000000000")
+        sharp.update(orig_width=1600, orig_height=1000, orig_bytes=120_000, sharpness_p99=140.0)
+        unsafe = dict(sharp, local_id="unsafe.jpg", dhash_hex="ffffffffffffffff")
+        low_res = dict(sharp, local_id="lowres.jpg", orig_width=640, orig_height=480, dhash_hex="0f0f0f0f0f0f0f0f")
+        dup = dict(sharp, local_id="dup.jpg", dhash_hex="0000000000000003")
+        vmap = {
+            "sharp.jpg": normalize_vision_result(sharp, vision(score=9.4)),
+            "unsafe.jpg": normalize_vision_result(unsafe, {"ambient_safe": False, "frame_score": 2.0}),
+            "lowres.jpg": normalize_vision_result(low_res, vision(score=9.0)),
+            "dup.jpg": normalize_vision_result(dup, vision(score=8.2)),
+        }
+        winners, rejections = select_curated_winners(
+            [sharp, unsafe, low_res, dup], vmap, Path("/nonexistent"), return_rejections=True
+        )
+        self.assertEqual([w["local_id"] for w in winners], ["sharp.jpg"])
+        self.assertEqual(
+            {r["local_id"]: r["gate"] for r in rejections},
+            {"unsafe.jpg": "safety_gate", "lowres.jpg": "quality_low_res", "dup.jpg": "burst_duplicate"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

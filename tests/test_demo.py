@@ -123,6 +123,83 @@ class DemoTests(unittest.TestCase):
         self.assertIn("--out-dir", help_out.getvalue())
         self.assertIn("--open", help_out.getvalue())
 
+    def test_demo_rerun_with_extra_source_files_scans_once_and_pills_exclude_constituent_portraits(self):
+        from echoframe import demo as demo_mod
+        from echoframe import extract_iphone_album as eia
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "existing_demo"
+            extra = target / "source" / "user_extra_photo.jpg"
+            extra.parent.mkdir(parents=True)
+            Image.new("RGB", (1600, 1000), "teal").save(extra, format="JPEG")
+
+            scan_calls = 0
+            orig_scan = eia.scan_photo_folder
+
+            def counting_scan(source_dir, thumbs_dir):
+                nonlocal scan_calls
+                scan_calls += 1
+                return orig_scan(source_dir, thumbs_dir)
+
+            with (
+                patch("urllib.request.urlopen", side_effect=AssertionError("unexpected network call")),
+                patch("echoframe.demo.scan_photo_folder", side_effect=counting_scan),
+                patch("echoframe.extract_iphone_album.scan_photo_folder", side_effect=counting_scan),
+            ):
+                summary = demo_mod.run_demo(target, open_browser=False, quiet=True)
+
+            self.assertEqual(scan_calls, 1)
+            self.assertTrue(extra.is_file())
+            self.assertEqual(summary["raw_photos"], 12)
+            self.assertEqual(summary["curated_photos"], 8)
+            self.assertEqual(summary["diptych_slides"], 2)
+
+            html_text = Path(summary["contact_sheet"]).read_text(encoding="utf-8")
+            self.assertNotIn("`${s.width}×${s.height} Landscape`", html_text)
+
+            if shutil.which("node"):
+                script_match = re.search(r"<script>(.*?)</script>", html_text, re.DOTALL)
+                self.assertIsNotNone(script_match)
+                probe_js = (
+                    """
+                    const assert = require('node:assert/strict');
+                    const nodes = {};
+                    const makeEl = () => ({
+                        style: {},
+                        dataset: {},
+                        classList: { toggle() {}, add() {}, remove() {} },
+                        addEventListener() {},
+                        appendChild() {},
+                    });
+                    global.document = {
+                        getElementById: id => nodes[id] ??= makeEl(),
+                        querySelectorAll: () => [],
+                        createElement: makeEl,
+                        addEventListener() {},
+                    };
+                    global.setInterval = () => 1;
+                    global.clearInterval = () => {};
+                    """
+                    + script_match.group(1)
+                    + """
+                    for (const ch of CHANNELS) {
+                        const list = filterPlaylist(ch.id);
+                        assert.equal(list.length, ch.count, `pill count mismatch for ${ch.id}`);
+                        assert.ok(list.every(s => s.in_default_frame), `non-default portrait source leaked into ${ch.id}`);
+                    }
+                    // Direct portrait slide renders true orientation, never '960×1440 Landscape'
+                    const samplePortrait = SLIDES.find(s => !s.in_default_frame && s.width < s.height);
+                    assert.ok(samplePortrait, 'expected a portrait slide in SLIDES');
+                    playlist = [samplePortrait];
+                    cursor = 0;
+                    renderStage();
+                    assert.match(nodes.stageMeta.textContent, /960×1440 Portrait/);
+                    assert.doesNotMatch(nodes.stageMeta.textContent, /960×1440 Landscape/);
+                    """
+                )
+                check = subprocess.run(["node", "-e", probe_js], capture_output=True, text=True)
+                self.assertEqual(check.returncode, 0, check.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -46,6 +46,9 @@ def test_parse_remote_version_payload_json_and_toml(monkeypatch: pytest.MonkeyPa
     manifest_json = json.dumps({"latest_version": "0.5.0"})
     assert update._parse_remote_version_payload(manifest_json) == "0.5.0"
 
+    gh_release_json = json.dumps({"tag_name": "v0.7.3", "name": "v0.7.3"})
+    assert update._parse_remote_version_payload(gh_release_json) == "0.7.3"
+
     pyproject = '[build-system]\nrequires = ["hatchling"]\n\n[project]\nname = "echoframe"\nversion = "0.6.1"\n'
     assert update._parse_remote_version_payload(pyproject) == "0.6.1"
 
@@ -88,29 +91,45 @@ def test_detect_install_kind_and_upgrade_commands(tmp_path: Path):
         assert update.detect_install_kind(repo_dir=plain_dir, executable=exe) == "uvx"
         assert (
             update.format_upgrade_command(repo_dir=plain_dir, executable=exe)
-            == "uvx --refresh echoframe@latest"
+            == f"uvx --refresh --from {update.GITHUB_INSTALL_SPEC} echoframe"
         )
 
     uv_tool_exe = "/Users/alex/.local/share/uv/tools/echoframe/bin/python"
     assert update.detect_install_kind(repo_dir=plain_dir, executable=uv_tool_exe) == "uv_tool"
     assert (
         update.format_upgrade_command(repo_dir=plain_dir, executable=uv_tool_exe)
-        == "uv tool upgrade echoframe"
+        == f"uv tool install --upgrade --force {update.GITHUB_INSTALL_SPEC}"
     )
 
     pipx_exe = "/Users/alex/.local/pipx/venvs/echoframe/bin/python"
     assert update.detect_install_kind(repo_dir=plain_dir, executable=pipx_exe) == "pipx"
     assert (
         update.format_upgrade_command(repo_dir=plain_dir, executable=pipx_exe)
-        == "pipx upgrade echoframe"
+        == f"pipx install --force {update.GITHUB_INSTALL_SPEC}"
     )
 
     pip_exe = "/Users/alex/venv/bin/python3"
     assert update.detect_install_kind(repo_dir=plain_dir, executable=pip_exe) == "pip"
     assert (
         update.format_upgrade_command(repo_dir=plain_dir, executable=pip_exe)
-        == "pip install -U echoframe"
+        == f"pip install -U {update.GITHUB_INSTALL_SPEC}"
     )
+
+
+def test_never_queries_third_party_pypi_echoframe_by_default(monkeypatch: pytest.MonkeyPatch):
+    _clear_disable_envs(monkeypatch)
+    urls = update._candidate_version_urls()
+    assert urls == [update.RAW_PYPROJECT_URL, update.GITHUB_RELEASES_API_URL]
+    assert all("pypi.org" not in u for u in urls)
+    for kind in ("uvx", "uv_tool", "pipx", "pip"):
+        cmd = update.format_upgrade_command(install_kind=kind)
+        assert update.GITHUB_INSTALL_SPEC in cmd
+        assert cmd not in {
+            "uv tool upgrade echoframe",
+            "pipx upgrade echoframe",
+            "pip install -U echoframe",
+            "uvx --refresh echoframe@latest",
+        }
 
 
 def test_cache_ttl_fallback_snooze_and_url_override(
@@ -123,10 +142,10 @@ def test_cache_ttl_fallback_snooze_and_url_override(
 
     def fake_fetch(url: str, timeout: float) -> str | None:
         calls.append((url, timeout))
-        if url == update.PYPI_JSON_URL:
-            return None  # force fallback to raw GitHub pyproject.toml
         if url == update.RAW_PYPROJECT_URL:
-            return '[project]\nname = "echoframe"\nversion = "0.2.0"\n'
+            return None  # force fallback to GitHub Releases API
+        if url == update.GITHUB_RELEASES_API_URL:
+            return json.dumps({"tag_name": "v0.2.0"})
         return None
 
     now = 1_700_000_000.0
@@ -140,8 +159,8 @@ def test_cache_ttl_fallback_snooze_and_url_override(
     assert first.latest_version == "0.2.0"
     assert first.update_available is True
     assert first.should_notify is True
-    assert first.upgrade_command == "pip install -U echoframe"
-    assert [c[0] for c in calls] == [update.PYPI_JSON_URL, update.RAW_PYPROJECT_URL]
+    assert first.upgrade_command == f"pip install -U {update.GITHUB_INSTALL_SPEC}"
+    assert [c[0] for c in calls] == [update.RAW_PYPROJECT_URL, update.GITHUB_RELEASES_API_URL]
     assert all(c[1] == update.UPDATE_HTTP_TIMEOUT_SECONDS for c in calls)
 
     cache_file = tmp_path / ".cache" / "echoframe" / "update-check.json"
@@ -259,7 +278,7 @@ def test_fetch_url_text_uses_timeout_and_handles_errors():
     fake_resp.__exit__.return_value = None
 
     with mock.patch("echoframe.update.urllib.request.urlopen", return_value=fake_resp) as open_mock:
-        body = update._fetch_url_text(update.PYPI_JSON_URL, timeout=1.5)
+        body = update._fetch_url_text(update.RAW_PYPROJECT_URL, timeout=1.5)
     assert body == '{"info": {"version": "0.2.0"}}'
     assert open_mock.call_args.kwargs["timeout"] == 1.5
 
@@ -267,7 +286,7 @@ def test_fetch_url_text_uses_timeout_and_handles_errors():
         "echoframe.update.urllib.request.urlopen",
         side_effect=urllib.error.URLError("offline"),
     ):
-        assert update._fetch_url_text(update.PYPI_JSON_URL, timeout=1.5) is None
+        assert update._fetch_url_text(update.RAW_PYPROJECT_URL, timeout=1.5) is None
 
 
 def test_run_update_check_only_and_install_kinds(
@@ -282,20 +301,20 @@ def test_run_update_check_only_and_install_kinds(
         check_only=True,
         install_kind="pip",
         allow_in_tests=True,
-        fetch_fn=lambda url, timeout: json.dumps({"info": {"version": "9.9.9"}}),
+        fetch_fn=lambda url, timeout: json.dumps({"tag_name": "v9.9.9"}),
     )
     assert check_res["ok"] is True
     assert check_res["check_only"] is True
     assert check_res["update_available"] is True
     assert check_res["latest_version"] == "9.9.9"
-    assert check_res["upgrade_command"] == "pip install -U echoframe"
+    assert check_res["upgrade_command"] == f"pip install -U {update.GITHUB_INSTALL_SPEC}"
     assert cache_path.is_file()
 
     # uvx returns clean manual_action_required and clears cache
     uvx_res = update.run_update(install_kind="uvx")
     assert uvx_res["ok"] is True
     assert uvx_res["manual_action_required"] is True
-    assert uvx_res["upgrade_command"] == "uvx --refresh echoframe@latest"
+    assert uvx_res["upgrade_command"] == f"uvx --refresh --from {update.GITHUB_INSTALL_SPEC} echoframe"
     assert not cache_path.exists()
 
     # git install with uv available
@@ -353,7 +372,7 @@ def test_run_update_check_only_and_install_kinds(
     ):
         uv_tool_res = update.run_update(install_kind="uv_tool")
     assert uv_tool_res["ok"] is True
-    assert ran_cmds == [["/usr/bin/uv", "tool", "upgrade", "echoframe"]]
+    assert ran_cmds == [["/usr/bin/uv", "tool", "install", "--upgrade", "--force", update.GITHUB_INSTALL_SPEC]]
 
     # pipx upgrade
     ran_cmds.clear()
@@ -366,14 +385,14 @@ def test_run_update_check_only_and_install_kinds(
     ):
         pipx_res = update.run_update(install_kind="pipx")
     assert pipx_res["ok"] is True
-    assert ran_cmds == [["/usr/bin/pipx", "upgrade", "echoframe"]]
+    assert ran_cmds == [["/usr/bin/pipx", "install", "--force", update.GITHUB_INSTALL_SPEC]]
 
     # pip upgrade
     ran_cmds.clear()
     with mock.patch("echoframe.update.subprocess.run", side_effect=fake_run):
         pip_res = update.run_update(install_kind="pip", executable="/py/python")
     assert pip_res["ok"] is True
-    assert ran_cmds == [["/py/python", "-m", "pip", "install", "-U", "echoframe"]]
+    assert ran_cmds == [["/py/python", "-m", "pip", "install", "-U", update.GITHUB_INSTALL_SPEC]]
 
 
 def test_run_update_handles_git_pull_failure_without_clearing_cache(

@@ -142,7 +142,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = p.parse_args(argv)
 
     suppress_notice = (
-        args.command == "update"
+        args.command in ("update", "demo")
         or "--json" in args.args
         or "-h" in args.args
         or "--help" in args.args

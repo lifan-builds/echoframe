@@ -26,26 +26,18 @@ try:
 except ImportError:  # pragma: no cover
     np = None  # type: ignore[assignment]
 
+from echoframe.gateway_client import (
+    is_openai_api_url,
+    is_openai_embedding_model,
+    resolve_serve_gateway_config,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
 DEFAULT_CURATED_DIR = Path.cwd() / "data" / "album"
 PROFILE_PATH = Path.cwd() / "private" / "profile.json"
 _PROFILE = json.loads(PROFILE_PATH.read_text(encoding="utf-8")) if PROFILE_PATH.is_file() else {}
-DEFAULT_GATEWAY = (
-    os.environ.get("EMBED_BASE_URL")
-    or os.environ.get("COLAB_BASE_URL")
-    or os.environ.get("OPENAI_BASE_URL")
-    or _PROFILE.get("embed_base_url")
-    or _PROFILE.get("openai_base_url")
-    or "https://api.openai.com/v1"
-)
-GATEWAY_TOKEN = (
-    os.environ.get("COLAB_API_KEY")
-    or os.environ.get("OPENAI_API_KEY")
-    or _PROFILE.get("colab_api_key")
-    or _PROFILE.get("openai_api_key")
-    or ""
-)
+DEFAULT_GATEWAY, GATEWAY_TOKEN = resolve_serve_gateway_config(profile=_PROFILE)
 
 IMAGE_TYPES = {
     ".jpg": "image/jpeg",
@@ -153,12 +145,17 @@ class AlbumServer(ThreadingHTTPServer):
         self,
         address,
         photos: Path | None = None,
-        gateway_url: str = DEFAULT_GATEWAY,
-        api_key: str = GATEWAY_TOKEN,
+        gateway_url: str | None = None,
+        api_key: str | None = None,
     ):
         self._photos: Path | None = None
-        self.gateway_url = gateway_url.rstrip("/")
-        self.api_key = api_key
+        resolved_url, resolved_key = resolve_serve_gateway_config(
+            gateway_url=gateway_url,
+            api_key=api_key,
+            profile=_PROFILE,
+        )
+        self.gateway_url = resolved_url
+        self.api_key = resolved_key
         self.clients: dict[str, dict] = {}
         self.lock = threading.Lock()
 
@@ -367,7 +364,7 @@ class AlbumServer(ThreadingHTTPServer):
                     {
                         "id": "search",
                         "name": f'Search: "{active_q}"',
-                        "description": "Live OpenAI semantic search playlist",
+                        "description": "Live semantic search playlist",
                         "count": len(slides),
                     },
                 )
@@ -433,8 +430,9 @@ class AlbumServer(ThreadingHTTPServer):
         }
 
     def _embed_query_live(self, query: str, model: str = "text-embedding-3-large") -> list[float] | None:
-        if not self.api_key and self.gateway_url.startswith("https://api.openai.com"):
-            return None
+        if is_openai_api_url(self.gateway_url):
+            if not self.api_key or not is_openai_embedding_model(model):
+                return None
         key = f"{model}::{query.strip().lower()}"
         with self.lock:
             if key in self._query_vec_cache:
@@ -494,7 +492,12 @@ class AlbumServer(ThreadingHTTPServer):
             and self._embed_matrix.shape[1] == len(q_vec)
             and len(self._embed_ids) > 0
         ):
-            mode = "openai_embeddings"
+            if is_openai_api_url(self.gateway_url):
+                mode = "openai_embeddings"
+            elif (manifest or {}).get("curation_backend") == "colab" or not is_openai_embedding_model(embed_model):
+                mode = "colab_embeddings"
+            else:
+                mode = "custom_embeddings"
             q_arr = np.asarray(q_vec, dtype=np.float32)
             cos_scores = self._embed_matrix @ q_arr
             cos_by_id = {sid: float(sc) for sid, sc in zip(self._embed_ids, cos_scores.tolist())}
@@ -793,7 +796,8 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1", help="Use your Wi-Fi IP (or 0.0.0.0) to expose to the LAN")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--photos", type=Path, help="Serve curated data/album directory or a plain JPG/PNG/WebP folder")
-    parser.add_argument("--embed-base-url", default=DEFAULT_GATEWAY, help="Optional OpenAI-compatible /embeddings URL for live vector query search")
+    parser.add_argument("--embed-base-url", default=None, help="Optional OpenAI-compatible /embeddings URL for live vector query search")
+    parser.add_argument("--api-key", default=None, help="Optional Bearer token for the embedding endpoint (defaults to OPENAI_API_KEY for OpenAI or COLAB_API_KEY for custom/Colab endpoints)")
     args = parser.parse_args()
 
     chosen_photos = args.photos
@@ -803,7 +807,12 @@ def main() -> None:
     if chosen_photos and not chosen_photos.is_dir():
         parser.error("Photo directory does not exist")
 
-    server = AlbumServer((args.host, args.port), chosen_photos, gateway_url=args.embed_base_url)
+    server = AlbumServer(
+        (args.host, args.port),
+        chosen_photos,
+        gateway_url=args.embed_base_url,
+        api_key=args.api_key,
+    )
     base_url = f"http://{args.host}:{server.server_port}"
     print(f"Ambient Frame: {base_url}/", flush=True)
     print(f"Gallery UI:    {base_url}/gallery", flush=True)

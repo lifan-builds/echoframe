@@ -101,6 +101,37 @@ class AdCheckTests(unittest.TestCase):
             self.assertEqual(cli.main(["demo", "--out-dir", "preview"]), 0)
         demo_main.assert_called_once_with(["--out-dir", "preview"], prog="echoframe demo")
 
+    def test_cli_demo_never_spawns_update_check_even_in_tty(self):
+        class _FakeTTY(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        fake_out = io.StringIO()
+        fake_err = _FakeTTY()
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"ECHOFRAME_NO_UPDATE_CHECK", "NO_UPDATE_NOTIFIER", "CI", "PYTEST_CURRENT_TEST"}
+        }
+        with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch("echoframe.demo.main", return_value=0) as demo_main,
+            mock.patch("echoframe.update.get_update_status", side_effect=AssertionError("demo must not trigger update check")),
+            mock.patch("urllib.request.urlopen", side_effect=AssertionError("demo must stay 100% offline")),
+            mock.patch.object(sys, "stdout", fake_out),
+            mock.patch.object(sys, "stderr", fake_err),
+        ):
+            self.assertEqual(cli.main(["demo", "--out-dir", "preview"]), 0)
+        demo_main.assert_called_once_with(["--out-dir", "preview"], prog="echoframe demo")
+        self.assertEqual(fake_err.getvalue(), "")
+
+    def test_release_workflow_accepts_refs_tags_and_no_blind_continue_on_error(self):
+        repo_root = Path(cli.__file__).resolve().parents[1]
+        workflow_text = (repo_root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn('removeprefix("refs/tags/")', workflow_text)
+        self.assertNotIn("continue-on-error: true", workflow_text)
+        self.assertIn("vars.PYPI_TRUSTED_PUBLISHING == 'true'", workflow_text)
+
 
 if __name__ == "__main__":
     unittest.main()

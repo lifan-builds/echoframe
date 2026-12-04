@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EchoFrame Demo — Curated 16:10 Ambient Album &amp; Contact Sheet</title>
+<style>
+  :root {
+    --bg: #0b0e13;
+    --panel: #121722;
+    --panel-border: rgba(255, 255, 255, 0.09);
+    --text: #eef1f7;
+    --muted: #98a3b8;
+    --gold: #e6bd72;
+    --cool: #7ab8f5;
+    --drop: #ef7c7c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(circle at 20% 0%, #172033 0%, var(--bg) 52%);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    line-height: 1.5;
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 36px 24px 72px; }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 18px; margin-bottom: 28px; }
+  .eyebrow { font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--gold); font-weight: 600; }
+  h1 { margin: 6px 0 8px; font-family: Georgia, "Times New Roman", serif; font-weight: 500; font-size: clamp(28px, 4vw, 40px); letter-spacing: -0.01em; }
+  .subtitle { margin: 0; color: var(--muted); max-width: 680px; font-size: 15px; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; margin-bottom: 30px; }
+  .kpi { background: var(--panel); border: 1px solid var(--panel-border); border-radius: 14px; padding: 16px 18px; }
+  .kpi-num { font-size: 28px; font-weight: 600; letter-spacing: -0.02em; }
+  .kpi-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; margin-top: 2px; }
+  .stage-panel { background: var(--panel); border: 1px solid var(--panel-border); border-radius: 18px; padding: 20px; margin-bottom: 36px; }
+  .stage-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }
+  .pills { display: flex; flex-wrap: wrap; gap: 8px; }
+  button.pill, button.ctrl {
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text);
+    border: 1px solid var(--panel-border);
+    border-radius: 999px;
+    padding: 7px 14px;
+    font-size: 13px;
+    cursor: pointer;
+    transition: background 140ms ease, border-color 140ms ease;
+  }
+  button.pill:hover, button.ctrl:hover { background: rgba(255, 255, 255, 0.11); }
+  button.pill.active { background: rgba(230, 189, 114, 0.18); border-color: var(--gold); color: #fff6e2; }
+  .frame-shell {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 10;
+    border-radius: 14px;
+    overflow: hidden;
+    background: #0b0e13;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    display: grid;
+    place-items: center;
+  }
+  .frame-shell img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+    transition: opacity 220ms ease;
+  }
+  .frame-overlay {
+    position: absolute;
+    left: 18px;
+    right: 18px;
+    bottom: 16px;
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 12px;
+    pointer-events: none;
+  }
+  .caption-chip {
+    background: rgba(11, 14, 19, 0.72);
+    backdrop-filter: blur(8px);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 12px;
+    padding: 10px 14px;
+  }
+  .caption-chip strong { display: block; font-size: 16px; font-weight: 500; }
+  .caption-chip span { font-size: 12px; color: var(--muted); }
+  h2 { font-family: Georgia, "Times New Roman", serif; font-weight: 500; font-size: 24px; margin: 32px 0 14px; }
+  .section-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; }
+  .slide-card, .drop-card {
+    background: var(--panel);
+    border: 1px solid var(--panel-border);
+    border-radius: 14px;
+    overflow: hidden;
+    transition: transform 150ms ease, border-color 150ms ease;
+  }
+  .slide-card { cursor: pointer; }
+  .slide-card:hover { transform: translateY(-2px); border-color: rgba(230, 189, 114, 0.45); }
+  .thumb-wrap, .drop-thumb-wrap { position: relative; aspect-ratio: 16 / 10; background: #090c10; overflow: hidden; }
+  .thumb-wrap img, .drop-thumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .drop-thumb-wrap img { opacity: 0.72; filter: saturate(0.75); }
+  .badge {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 9px;
+    border-radius: 999px;
+    backdrop-filter: blur(6px);
+  }
+  .badge-dip { background: rgba(230, 189, 114, 0.9); color: #17130a; }
+  .badge-land { background: rgba(122, 184, 245, 0.88); color: #08131f; }
+  .badge-port { background: rgba(18, 23, 34, 0.82); color: #d5dce8; border: 1px solid rgba(255, 255, 255, 0.18); }
+  .badge-drop { background: rgba(239, 124, 124, 0.92); color: #240808; }
+  .card-body { padding: 13px 14px 15px; }
+  .card-title { font-weight: 600; font-size: 14px; margin-bottom: 4px; }
+  .card-meta { font-size: 12px; color: #c7d0e0; }
+  .card-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .hidden { display: none !important; }
+  .lightbox {
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 7, 11, 0.92);
+    display: none;
+    place-items: center;
+    padding: 24px;
+    z-index: 40;
+  }
+  .lightbox.open { display: grid; }
+  .lightbox img { max-width: 94vw; max-height: 82vh; border-radius: 10px; border: 1px solid rgba(255, 255, 255, 0.16); }
+  .lightbox-cap { margin-top: 12px; text-align: center; color: #dbe2ef; font-size: 14px; }
+  footer { margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--panel-border); color: var(--muted); font-size: 13px; }
+  code { background: rgba(255, 255, 255, 0.07); padding: 2px 6px; border-radius: 6px; color: #f1dfba; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <div class="eyebrow">EchoFrame Zero-Hardware Local Demo</div>
+      <h1>Ambient 16:10 Contact Sheet</h1>
+      <p class="subtitle">Synthesized {{SOURCE_CATALOG_COUNT}} raw camera-roll frames locally and ran the real EchoFrame technical quality gates, safety filter, 64-bit dHash burst deduplication, and 1920×1200 museum-matte portrait diptych pairing—with zero Apple Photos or API keys.</p>
+    </div>
+  </header>
+
+  <section class="kpis">
+    <div class="kpi"><div class="kpi-num">{{SOURCE_CATALOG_COUNT}}</div><div class="kpi-label">Raw Library Photos</div></div>
+    <div class="kpi"><div class="kpi-num">{{CURATED_PHOTOS_COUNT}}</div><div class="kpi-label">Curated Winners</div></div>
+    <div class="kpi"><div class="kpi-num">{{DEFAULT_FRAME_SLIDES}}</div><div class="kpi-label">16:10 Frame Slides ({{DIPTYCH_SLIDES}} Diptychs)</div></div>
+    <div class="kpi"><div class="kpi-num">{{DROPPED_COUNT}}</div><div class="kpi-label">Filtered by Gates</div></div>
+  </section>
+
+  <section class="stage-panel">
+    <div class="stage-bar">
+      <div class="pills" id="channelPills"></div>
+      <div class="pills">
+        <button class="ctrl" id="prevBtn" type="button">Prev</button>
+        <button class="ctrl" id="playBtn" type="button">Pause</button>
+        <button class="ctrl" id="nextBtn" type="button">Next</button>
+      </div>
+    </div>
+    <div class="frame-shell" id="frameShell">
+      <img id="stageImg" alt="EchoFrame live preview">
+      <div class="frame-overlay">
+        <div class="caption-chip">
+          <strong id="stageCaption"></strong>
+          <span id="stageMeta"></span>
+        </div>
+        <div class="caption-chip"><span id="stageCounter"></span></div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="section-head">
+      <h2 style="margin:0">Curated Slides</h2>
+      <div class="pills" id="gridFilters">
+        <button class="pill active" data-filter="default" type="button">16:10 Frame ({{DEFAULT_FRAME_SLIDES}})</button>
+        <button class="pill" data-filter="diptych" type="button">Portrait Diptychs ({{DIPTYCH_SLIDES}})</button>
+        <button class="pill" data-filter="all" type="button">All Slides ({{ALL_SLIDES_COUNT}})</button>
+      </div>
+    </div>
+    <div class="grid" id="slideGrid">
+      {{SLIDE_CARDS}}
+    </div>
+  </section>
+
+  <section>
+    <h2>Filtered Out by Quality &amp; Safety Gates</h2>
+    <div class="grid">
+      {{DROPPED_CARDS}}
+    </div>
+  </section>
+
+  <footer>
+    Next step on your real photos: <code>echoframe curate --source-dir ~/Pictures/iPhone-Export</code> · Verify Echo Show DNS sinkholing: <code>echoframe ad-check</code><br>
+    Based on EchoFrame by lifan-builds (https://github.com/lifan-builds/echoframe)
+  </footer>
+</div>
+
+<div class="lightbox" id="lightbox">
+  <div>
+    <img id="lightboxImg" alt="">
+    <div class="lightbox-cap" id="lightboxCap"></div>
+  </div>
+</div>
+
+<script>
+const SLIDES = {{SLIDES_JSON}};
+const CHANNELS = {{CHANNELS_JSON}};
+let activeChannel = "smart_frame";
+let playlist = [];
+let cursor = 0;
+let playing = true;
+let timer = null;
+
+function filterPlaylist(channelId) {
+  if (channelId === "smart_frame") return SLIDES.filter(s => s.in_default_frame);
+  const matches = SLIDES.filter(s => (s.channels || []).includes(channelId));
+  const frameReady = matches.filter(s => s.in_default_frame);
+  return frameReady.length ? frameReady : matches;
+}
+
+function formatSlideOrientation(s) {
+  if (s.orientation) return s.orientation.charAt(0).toUpperCase() + s.orientation.slice(1);
+  if (s.width < s.height) return "Portrait";
+  if (s.width > s.height) return "Landscape";
+  return "Square";
+}
+
+function renderStage() {
+  if (!playlist.length) return;
+  const s = playlist[cursor % playlist.length];
+  const img = document.getElementById("stageImg");
+  const shell = document.getElementById("frameShell");
+  const rgb = s.accent_rgb || [80, 96, 120];
+  shell.style.background = `radial-gradient(circle at 50% 50%, rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, 0.28), #0b0e13 76%)`;
+  img.src = s.src;
+  img.alt = s.display_caption;
+  document.getElementById("stageCaption").textContent = s.display_caption;
+  const kindText = s.kind === "diptych"
+    ? `1920×1200 Portrait Diptych (affinity ${s.pair_affinity})`
+    : `${s.width}×${s.height} ${formatSlideOrientation(s)}`;
+  document.getElementById("stageMeta").textContent = `${s.date_label} · ${kindText} · score ${s.frame_score}`;
+  document.getElementById("stageCounter").textContent = `${(cursor % playlist.length) + 1} / ${playlist.length}`;
+}
+
+function setChannel(channelId) {
+  activeChannel = channelId;
+  playlist = filterPlaylist(channelId);
+  cursor = 0;
+  document.querySelectorAll("#channelPills .pill").forEach(btn => {
+    btn.classList.toggle("active", btn.dataset.ch === channelId);
+  });
+  renderStage();
+}
+
+function step(delta) {
+  if (!playlist.length) return;
+  cursor = (cursor + delta + playlist.length) % playlist.length;
+  renderStage();
+}
+
+function resetTimer() {
+  if (timer) clearInterval(timer);
+  if (playing) timer = setInterval(() => step(1), 5000);
+}
+
+const pillRoot = document.getElementById("channelPills");
+CHANNELS.forEach(ch => {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "pill";
+  btn.dataset.ch = ch.id;
+  btn.textContent = `${ch.name} (${ch.count})`;
+  btn.addEventListener("click", () => { setChannel(ch.id); resetTimer(); });
+  pillRoot.appendChild(btn);
+});
+
+document.getElementById("prevBtn").addEventListener("click", () => { step(-1); resetTimer(); });
+document.getElementById("nextBtn").addEventListener("click", () => { step(1); resetTimer(); });
+document.getElementById("playBtn").addEventListener("click", e => {
+  playing = !playing;
+  e.target.textContent = playing ? "Pause" : "Play";
+  resetTimer();
+});
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") document.getElementById("lightbox").classList.remove("open");
+  else if (e.key === "ArrowRight") { step(1); resetTimer(); }
+  else if (e.key === "ArrowLeft") { step(-1); resetTimer(); }
+});
+
+function applyGridFilter(mode) {
+  document.querySelectorAll("#gridFilters .pill").forEach(b => b.classList.toggle("active", b.dataset.filter === mode));
+  document.querySelectorAll("#slideGrid .slide-card").forEach(card => {
+    const show = mode === "all" || (mode === "default" && card.dataset.group === "default") || (mode === "diptych" && card.dataset.kind === "diptych");
+    card.classList.toggle("hidden", !show);
+  });
+}
+document.querySelectorAll("#gridFilters .pill").forEach(btn => {
+  btn.addEventListener("click", () => applyGridFilter(btn.dataset.filter));
+});
+
+document.querySelectorAll("#slideGrid .slide-card").forEach(card => {
+  card.addEventListener("click", () => {
+    const s = SLIDES[Number(card.dataset.index)];
+    document.getElementById("lightboxImg").src = s.src;
+    document.getElementById("lightboxCap").textContent = `${s.display_caption} — ${s.date_label} (${s.width}×${s.height})`;
+    document.getElementById("lightbox").classList.add("open");
+  });
+});
+document.getElementById("lightbox").addEventListener("click", e => {
+  e.currentTarget.classList.remove("open");
+});
+
+setChannel(CHANNELS.length ? CHANNELS[0].id : "smart_frame");
+applyGridFilter("default");
+resetTimer();
+</script>
+</body>
+</html>

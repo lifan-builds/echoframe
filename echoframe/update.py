@@ -27,8 +27,12 @@ except ImportError:  # Python 3.10 fallback
     tomllib = None  # type: ignore[assignment]
 
 PACKAGE_NAME = "echoframe"
-PYPI_JSON_URL = "https://pypi.org/pypi/echoframe/json"
-RAW_PYPROJECT_URL = "https://raw.githubusercontent.com/lifan-builds/echoframe/main/pyproject.toml"
+GITHUB_REPO = "lifan-builds/echoframe"
+GITHUB_INSTALL_SPEC = f"git+https://github.com/{GITHUB_REPO}"
+RAW_PYPROJECT_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/pyproject.toml"
+GITHUB_RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+# Bare 'echoframe' on PyPI belongs to an unrelated third-party package; keep unset until an owned PyPI name is configured.
+PYPI_PACKAGE_NAME: str | None = None
 
 UPDATE_CHECK_TTL_SECONDS: float = 43200.0
 UPDATE_FAILURE_BACKOFF_SECONDS: float = 1800.0
@@ -46,7 +50,7 @@ class UpdateStatus:
     update_available: bool = False
     should_notify: bool = False
     install_kind: str = "pip"
-    upgrade_command: str = "pip install -U echoframe"
+    upgrade_command: str = f"pip install -U {GITHUB_INSTALL_SPEC}"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -94,7 +98,10 @@ def _parse_remote_version_payload(text: str) -> str | None:
             if ver:
                 return ver
         ver = str(data.get("latest_version") or data.get("version") or "").strip()
-        return ver or None
+        if ver:
+            return ver
+        tag = str(data.get("tag_name") or "").strip().lstrip("vV")
+        return tag or None
 
     if tomllib is not None:
         try:
@@ -179,6 +186,10 @@ def detect_install_kind(
     return "pip"
 
 
+def _install_spec() -> str:
+    return PYPI_PACKAGE_NAME or GITHUB_INSTALL_SPEC
+
+
 def format_upgrade_command(
     repo_dir: Path | None = None,
     *,
@@ -186,22 +197,32 @@ def format_upgrade_command(
     executable: str | None = None,
 ) -> str:
     kind = install_kind or detect_install_kind(repo_dir, executable=executable)
+    spec = _install_spec()
     if kind == "uvx":
-        return "uvx --refresh echoframe@latest"
+        if PYPI_PACKAGE_NAME:
+            return f"uvx --refresh {PYPI_PACKAGE_NAME}@latest"
+        return f"uvx --refresh --from {GITHUB_INSTALL_SPEC} {PACKAGE_NAME}"
     if kind == "uv_tool":
-        return "uv tool upgrade echoframe"
+        if PYPI_PACKAGE_NAME:
+            return f"uv tool upgrade {PYPI_PACKAGE_NAME}"
+        return f"uv tool install --upgrade --force {GITHUB_INSTALL_SPEC}"
     if kind == "pipx":
-        return "pipx upgrade echoframe"
+        if PYPI_PACKAGE_NAME:
+            return f"pipx upgrade {PYPI_PACKAGE_NAME}"
+        return f"pipx install --force {GITHUB_INSTALL_SPEC}"
     if kind == "git":
         return "echoframe update"
-    return "pip install -U echoframe"
+    return f"pip install -U {spec}"
 
 
 def _candidate_version_urls() -> list[str]:
     override = os.environ.get("ECHOFRAME_VERSION_CHECK_URL", "").strip()
     if override:
         return [override]
-    return [PYPI_JSON_URL, RAW_PYPROJECT_URL]
+    urls = [RAW_PYPROJECT_URL, GITHUB_RELEASES_API_URL]
+    if PYPI_PACKAGE_NAME:
+        urls.append(f"https://pypi.org/pypi/{PYPI_PACKAGE_NAME}/json")
+    return urls
 
 
 def _read_update_cache_file(cache_path: Path) -> dict[str, Any]:
@@ -440,7 +461,7 @@ def run_update(
             "steps": [],
         }
         if not ok:
-            payload["error"] = "Failed to check for updates from PyPI or GitHub."
+            payload["error"] = "Failed to check for updates from GitHub."
         return payload
 
     cur_ver = get_current_version(repo_dir)
@@ -538,7 +559,12 @@ def run_update(
                 "steps": steps,
                 "error": "uv executable not found in PATH.",
             }
-        step = _run_step("uv_tool_upgrade", [uv_exe, "tool", "upgrade", PACKAGE_NAME], timeout=300)
+        uv_cmd = (
+            [uv_exe, "tool", "upgrade", PYPI_PACKAGE_NAME]
+            if PYPI_PACKAGE_NAME
+            else [uv_exe, "tool", "install", "--upgrade", "--force", GITHUB_INSTALL_SPEC]
+        )
+        step = _run_step("uv_tool_upgrade", uv_cmd, timeout=300)
         steps.append(step)
     elif kind == "pipx":
         pipx_exe = shutil.which("pipx")
@@ -552,11 +578,16 @@ def run_update(
                 "steps": steps,
                 "error": "pipx executable not found in PATH.",
             }
-        step = _run_step("pipx_upgrade", [pipx_exe, "upgrade", PACKAGE_NAME], timeout=300)
+        pipx_cmd = (
+            [pipx_exe, "upgrade", PYPI_PACKAGE_NAME]
+            if PYPI_PACKAGE_NAME
+            else [pipx_exe, "install", "--force", GITHUB_INSTALL_SPEC]
+        )
+        step = _run_step("pipx_upgrade", pipx_cmd, timeout=300)
         steps.append(step)
     else:
         py_exe = executable or sys.executable
-        step = _run_step("pip_upgrade", [py_exe, "-m", "pip", "install", "-U", PACKAGE_NAME], timeout=300)
+        step = _run_step("pip_upgrade", [py_exe, "-m", "pip", "install", "-U", _install_spec()], timeout=300)
         steps.append(step)
 
     if not step["ok"]:

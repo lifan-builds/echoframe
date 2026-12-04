@@ -22,28 +22,151 @@ Pipeline stages:
 from __future__ import annotations
 
 import argparse
-import base64
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timezone
 import hashlib
-from itertools import combinations
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
-import urllib.error
-import urllib.request
+from typing import Any, Dict, List, Optional, Set, Tuple, overload
 import uuid
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+
+from echoframe.colab_batch import (
+    BATCH_FORMAT_V1,
+    RESULTS_FORMAT_V1,
+    _normalize_unit_vec,
+    export_curation_batch,
+    index_album_slides,
+    index_slides_from_imported_results,
+    load_imported_curation_results,
+    load_reusable_slide_vectors,
+    read_json_dict,
+    write_json_atomic,
+    write_slide_vectors,
+)
+from echoframe.diptych import (
+    DEFAULT_DIPTYCH_SIZE,
+    PORTRAIT_MAX_ASPECT,
+    build_diptych_slide_record,
+    compose_gallery_matte,
+    diptych_resolution_tier,
+    hamming_hex,
+    pair_portrait_diptychs,
+    parse_iso_dt,
+    render_diptych_jpeg,
+    rerender_manifest_diptychs,
+    subject_crop_resize,
+)
+from echoframe.gateway_client import (
+    EMBEDDING_DIMENSIONS,
+    EMBEDDING_MODEL,
+    OPENAI_DEFAULT_BASE_URL,
+    LocalGateway,
+    NoEmbeddingAccounts,
+    extract_message_text,
+    is_openai_api_url,
+    is_openai_embedding_model,
+    parse_json_object,
+    resolve_api_key_for_url,
+    url_origin,
+)
+
+__all__ = [
+    "AMBIENT_SYSTEM_PROMPT",
+    "BATCH_FORMAT_V1",
+    "CLICHE_WORDS",
+    "CURATOR_REPO",
+    "DEFAULT_CATALOG",
+    "DEFAULT_COLAB_EMBED_MODEL",
+    "DEFAULT_COLAB_GATEWAY",
+    "DEFAULT_COLAB_VISION_MODEL",
+    "DEFAULT_DIPTYCH_SIZE",
+    "DEFAULT_GATEWAY",
+    "DEFAULT_OUT_DIR",
+    "DEFAULT_USB_DAEMON",
+    "DEFAULT_USB_ORIGINALS",
+    "DEFAULT_VISION_CACHE",
+    "DEFAULT_VISION_MODEL",
+    "EMBEDDING_DIMENSIONS",
+    "EMBEDDING_MODEL",
+    "FAMILY_CHANNEL_DESC",
+    "FAMILY_CHANNEL_ID",
+    "FAMILY_CHANNEL_NAME",
+    "GATEWAY_TOKEN",
+    "LocalGateway",
+    "NoEmbeddingAccounts",
+    "PET_PATTERN",
+    "PORTRAIT_MAX_ASPECT",
+    "PROFILE",
+    "PROFILE_ERROR",
+    "PROFILE_PATH",
+    "RESULTS_FORMAT_V1",
+    "SRGB_PROFILE",
+    "SUBJECT_BIRTH_DATE",
+    "SUBJECT_NAME",
+    "UNSAFE_TEXT_PATTERN",
+    "VALID_CHANNELS",
+    "VALID_PALETTES",
+    "_normalize_unit_vec",
+    "build_diptych_slide_record",
+    "build_slide_embedding_doc",
+    "build_vision_meta_hint",
+    "build_vision_user_prompt",
+    "compose_gallery_matte",
+    "compute_accent_rgb",
+    "compute_dhash_hex",
+    "compute_sharpness_p99",
+    "diptych_resolution_tier",
+    "export_curation_batch",
+    "extract_message_text",
+    "filter_candidates",
+    "find_existing_original",
+    "format_date_badge",
+    "hamming_hex",
+    "index_album_slides",
+    "index_slides_from_imported_results",
+    "interleave_slides_for_frame",
+    "is_openai_api_url",
+    "is_openai_embedding_model",
+    "is_usb_bridge_alive",
+    "load_imported_curation_results",
+    "load_reusable_slide_vectors",
+    "main",
+    "normalize_vision_result",
+    "pair_portrait_diptychs",
+    "parse_iso_dt",
+    "parse_json_object",
+    "passes_technical_quality",
+    "probe_image_dimensions",
+    "read_json_dict",
+    "render_diptych_jpeg",
+    "request_usb_originals_ipc",
+    "rerender_manifest_diptychs",
+    "resolution_tier",
+    "resolve_api_key_for_url",
+    "resolve_backend_config",
+    "run_ambient_vision_pass",
+    "run_pipeline",
+    "scan_photo_folder",
+    "season_for_month",
+    "select_curated_winners",
+    "subject_crop_resize",
+    "transcode_to_srgb_jpeg",
+    "upgrade_originals_in_place",
+    "write_json_atomic",
+    "write_slide_vectors",
+]
 
 PROFILE_PATH = Path.cwd() / "private" / "profile.json"
 PROFILE: Dict[str, Any] = {}
@@ -60,7 +183,7 @@ DEFAULT_USB_ORIGINALS = Path(PROFILE["usb_originals_dir"]) if PROFILE.get("usb_o
 DEFAULT_USB_DAEMON = Path(PROFILE["usb_daemon_dir"]) if PROFILE.get("usb_daemon_dir") else (Path.cwd() / "data/usb_daemon")
 DEFAULT_OUT_DIR = Path.cwd() / "data/album"
 DEFAULT_VISION_CACHE = Path.cwd() / "data/ambient_vision_cache.json"
-DEFAULT_GATEWAY = os.environ.get("OPENAI_BASE_URL") or PROFILE.get("openai_base_url") or "https://api.openai.com/v1"
+DEFAULT_GATEWAY = os.environ.get("OPENAI_BASE_URL") or PROFILE.get("openai_base_url") or OPENAI_DEFAULT_BASE_URL
 GATEWAY_TOKEN = os.environ.get("OPENAI_API_KEY") or PROFILE.get("openai_api_key") or ""
 DEFAULT_VISION_MODEL = os.environ.get("VISION_MODEL") or PROFILE.get("vision_model") or "gpt-4.1-mini"
 DEFAULT_COLAB_GATEWAY = (
@@ -79,8 +202,6 @@ DEFAULT_COLAB_EMBED_MODEL = (
     or PROFILE.get("colab_embed_model")
     or "google/siglip2-so400m-patch14-384"
 )
-BATCH_FORMAT_V1 = "echoframe.curate_batch.v1"
-RESULTS_FORMAT_V1 = "echoframe.curate_results.v1"
 
 SUBJECT_NAME = str(PROFILE.get("subject_name") or "").strip()
 SUBJECT_BIRTH_DATE = date.fromisoformat(PROFILE["subject_birth_date"]) if PROFILE.get("subject_birth_date") else None
@@ -106,9 +227,6 @@ VALID_PALETTES = (
     "soft_neutral",
     "vibrant",
 )
-
-EMBEDDING_MODEL = "text-embedding-3-large"
-EMBEDDING_DIMENSIONS = 3072
 
 UNSAFE_TEXT_PATTERN = re.compile(
     r"\b("
@@ -160,23 +278,6 @@ Rules:
 7. "display_caption": warm, concrete, natural 3-7 word gallery title for a subtle corner label (e.g. "Afternoon powder beneath pine ridges", "Sharing hotpot around the table", "Morning cuddles in knit stripes"). Avoid cheesy AI clichés ("pure bliss", "magical", "timeless", "tapestry") and never invent personal names not present in metadata."""
 
 
-def parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
-    if not value:
-        return None
-    txt = value.strip()
-    if not txt:
-        return None
-    if txt.endswith("Z"):
-        txt = txt[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(txt)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt
-    except ValueError:
-        return None
-
-
 def season_for_month(month: int) -> str:
     if month in (12, 1, 2):
         return "Winter"
@@ -220,9 +321,14 @@ def probe_image_dimensions(src_path: Path) -> Tuple[int, int]:
     try:
         with Image.open(src_path) as im:
             return ImageOps.exif_transpose(im).size
-    except OSError:
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        sips_exe = shutil.which("sips")
+        if not sips_exe:
+            raise OSError(f"Cannot decode {src_path} without macOS 'sips' or a Pillow codec: {exc}") from exc
         probe = subprocess.run(
-            ["sips", "-g", "pixelWidth", "-g", "pixelHeight", "-g", "orientation", str(src_path)],
+            [sips_exe, "-g", "pixelWidth", "-g", "pixelHeight", "-g", "orientation", str(src_path)],
             capture_output=True, text=True, check=True, timeout=30,
         )
         props = dict(re.findall(r"^\s*(pixelWidth|pixelHeight|orientation): (\S+)", probe.stdout, re.MULTILINE))
@@ -233,7 +339,7 @@ def probe_image_dimensions(src_path: Path) -> Tuple[int, int]:
             with tempfile.TemporaryDirectory() as tmp:
                 preview = Path(tmp) / "orientation.jpg"
                 subprocess.run(
-                    ["sips", "-s", "format", "jpeg", "-z", "1", "1", str(src_path), "--out", str(preview)],
+                    [sips_exe, "-s", "format", "jpeg", "-z", "1", "1", str(src_path), "--out", str(preview)],
                     capture_output=True, check=True, timeout=30,
                 )
                 with Image.open(preview) as im:
@@ -279,9 +385,14 @@ def scan_photo_folder(source_dir: Path, thumbs_dir: Path) -> List[Dict[str, Any]
             continue
         rel_id = str(p.relative_to(source_dir)).replace(os.sep, "__")
         thumb_path = thumbs_dir / f"{hashlib.sha1(rel_id.encode('utf-8')).hexdigest()[:14]}.jpg"
-        if not thumb_path.is_file():
-            transcode_to_srgb_jpeg(p, thumb_path, max_dim=640, enhance_thumb=False)
-        if not thumb_path.is_file():
+        try:
+            if not thumb_path.is_file():
+                transcode_to_srgb_jpeg(p, thumb_path, max_dim=640, enhance_thumb=False)
+            if not thumb_path.is_file():
+                continue
+            w, h = probe_image_dimensions(p)
+        except OSError as exc:
+            print(f"  [scan-warn] skipping unreadable image {rel_id}: {exc}", file=sys.stderr, flush=True)
             continue
         created_iso = None
         try:
@@ -294,7 +405,6 @@ def scan_photo_folder(source_dir: Path, thumbs_dir: Path) -> List[Dict[str, Any]
             created_iso = None
         if not created_iso:
             created_iso = datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc).isoformat()
-        w, h = probe_image_dimensions(p)
         with Image.open(thumb_path) as tim:
             dh = compute_dhash_hex(tim)
         items.append(
@@ -322,38 +432,6 @@ def scan_photo_folder(source_dir: Path, thumbs_dir: Path) -> List[Dict[str, Any]
     return items
 
 
-def hamming_hex(a: str, b: str) -> int:
-    try:
-        return (int(a, 16) ^ int(b, 16)).bit_count()
-    except ValueError:
-        return 64
-
-
-def parse_json_object(raw_text: str) -> Dict[str, Any]:
-    """Parse a JSON object from model output, tolerating markdown code fences."""
-    txt = (raw_text or "").strip()
-    try:
-        parsed = json.loads(txt)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-    fenced = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.IGNORECASE | re.DOTALL).strip()
-    try:
-        parsed = json.loads(fenced)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-    start = fenced.find("{")
-    end = fenced.rfind("}")
-    if start != -1 and end > start:
-        parsed = json.loads(fenced[start : end + 1])
-        if isinstance(parsed, dict):
-            return parsed
-    raise ValueError(f"Expected JSON object from vision model, got: {txt[:200]!r}")
-
-
 def build_vision_meta_hint(item: Dict[str, Any]) -> Dict[str, Any]:
     dt = parse_iso_dt(item.get("creation_date"))
     post_birth = bool(SUBJECT_BIRTH_DATE and dt and dt.date() >= SUBJECT_BIRTH_DATE)
@@ -377,156 +455,6 @@ def build_vision_user_prompt(meta_hint: Dict[str, Any]) -> str:
         "(ambient_safe, frame_score, channels, focal_xy, color_palette, visual_theme, display_caption). "
         f"Metadata JSON: {json.dumps(meta_hint)}"
     )
-
-
-class NoEmbeddingAccounts(RuntimeError):
-    """The local gateway has no eligible Platform API account for embeddings."""
-
-
-class LocalGateway:
-    """OpenAI-compatible client supporting OpenAI, local gateways, and $0 Colab GPU endpoints."""
-
-    def __init__(
-        self,
-        base_url: str = DEFAULT_GATEWAY,
-        token: str = GATEWAY_TOKEN,
-        timeout: int = 75,
-        *,
-        embed_base_url: Optional[str] = None,
-        embed_token: Optional[str] = None,
-        backend: str = "openai",
-    ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.embed_base_url = (embed_base_url or base_url).rstrip("/")
-        self.token = token
-        self.embed_token = token if embed_token is None else embed_token
-        self.backend = backend
-        self.timeout = timeout
-        self.lock = threading.Lock()
-        self.usage_stats = {
-            "vision_calls": 0,
-            "vision_cached_hits": 0,
-            "vision_prompt_tokens": 0,
-            "vision_completion_tokens": 0,
-            "embedding_calls": 0,
-            "embedding_inputs": 0,
-            "embedding_tokens": 0,
-        }
-
-    def post_json(
-        self,
-        path: str,
-        payload: Dict[str, Any],
-        retries: int = 3,
-        *,
-        base_url: Optional[str] = None,
-        token: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        raw_body = json.dumps(payload).encode("utf-8")
-        effective_base = (base_url or self.base_url).rstrip("/")
-        effective_token = self.token if token is None else token
-        headers = {"Content-Type": "application/json"}
-        if effective_token:
-            headers["Authorization"] = f"Bearer {effective_token}"
-        last_err: Optional[Exception] = None
-        for attempt in range(retries):
-            req = urllib.request.Request(
-                f"{effective_base}{path}",
-                data=raw_body,
-                headers=headers,
-                method="POST",
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    return json.loads(resp.read().decode("utf-8"))
-            except urllib.error.HTTPError as exc:
-                detail = exc.read().decode("utf-8", "ignore")
-                last_err = RuntimeError(f"HTTP {exc.code} on {path}: {detail[:320]}")
-                if path == "/embeddings" and exc.code == 503:
-                    try:
-                        error_code = json.loads(detail)["error"]["code"]
-                    except (ValueError, KeyError, TypeError):
-                        error_code = None
-                    if error_code == "no_api_key_accounts":
-                        raise NoEmbeddingAccounts(detail) from exc
-                if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < retries:
-                    time.sleep(1.4 * (attempt + 1))
-                    continue
-                raise last_err from exc
-            except Exception as exc:
-                last_err = exc
-                if attempt + 1 < retries:
-                    time.sleep(1.4 * (attempt + 1))
-                    continue
-                raise
-        raise RuntimeError(f"Gateway request failed on {path}: {last_err}")
-
-    def evaluate_ambient_photo(self, item: Dict[str, Any], model: str = DEFAULT_VISION_MODEL) -> Dict[str, Any]:
-        thumb_path = Path(item["thumb_path"])
-        b64 = base64.b64encode(thumb_path.read_bytes()).decode("ascii")
-        meta_hint = build_vision_meta_hint(item)
-        payload: Dict[str, Any] = {
-            "model": model,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": AMBIENT_SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": build_vision_user_prompt(meta_hint)},
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "low"},
-                        },
-                    ],
-                },
-            ],
-        }
-        if self.backend == "openai":
-            payload["store"] = False
-        resp = self.post_json("/chat/completions", payload)
-        usage = resp.get("usage") or {}
-        with self.lock:
-            self.usage_stats["vision_calls"] += 1
-            self.usage_stats["vision_prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
-            self.usage_stats["vision_completion_tokens"] += int(usage.get("completion_tokens") or 0)
-        content = resp["choices"][0]["message"]["content"]
-        parsed = parse_json_object(content)
-        parsed["_usage"] = {
-            "prompt_tokens": int(usage.get("prompt_tokens") or 0),
-            "completion_tokens": int(usage.get("completion_tokens") or 0),
-        }
-        return parsed
-
-    def embed_texts(
-        self,
-        texts: List[str],
-        model: str = EMBEDDING_MODEL,
-        batch_size: int = 64,
-        default_dim: int = EMBEDDING_DIMENSIONS,
-    ) -> np.ndarray:
-        if not texts:
-            return np.empty((0, default_dim), dtype=np.float32)
-        all_vecs = []
-        for start in range(0, len(texts), batch_size):
-            chunk = texts[start : start + batch_size]
-            resp = self.post_json(
-                "/embeddings",
-                {"model": model, "input": chunk},
-                base_url=self.embed_base_url,
-                token=self.embed_token,
-            )
-            usage = resp.get("usage") or {}
-            with self.lock:
-                self.usage_stats["embedding_calls"] += 1
-                self.usage_stats["embedding_inputs"] += len(chunk)
-                self.usage_stats["embedding_tokens"] += int(usage.get("total_tokens") or usage.get("prompt_tokens") or 0)
-            rows = sorted(resp["data"], key=lambda r: r["index"])
-            all_vecs.extend(row["embedding"] for row in rows)
-        arr = np.asarray(all_vecs, dtype=np.float32)
-        norms = np.linalg.norm(arr, axis=1, keepdims=True)
-        norms = np.where(norms == 0, 1.0, norms)
-        return arr / norms
 
 
 def _has_subject_flag(item: Dict[str, Any]) -> Tuple[bool, bool]:
@@ -570,7 +498,6 @@ def filter_candidates(catalog_items: List[Dict[str, Any]], limit: Optional[int] 
         ):
             candidates.append(item)
 
-    # Sort deterministically so `--limit` samples across high-scoring diverse years
     candidates.sort(
         key=lambda x: (
             -(float(x.get("aesthetic_score") or 0.0) + (0.4 if x.get("is_favorite") else 0.0)),
@@ -667,31 +594,29 @@ def run_ambient_vision_pass(
     model: str = "gpt-6.1-sol",
     workers: int = 28,
 ) -> Dict[str, Dict[str, Any]]:
-    """Evaluate candidates concurrently with atomic checkpointing every 50 items."""
-    cache: Dict[str, Dict[str, Any]] = {}
-    if cache_path.is_file():
-        try:
-            cache = json.loads(cache_path.read_text(encoding="utf-8"))
-        except Exception:
-            cache = {}
+    """Evaluate candidates concurrently with serialized atomic checkpointing every 50 items."""
+    cache = read_json_dict(cache_path)
 
     lock = threading.Lock()
+    write_lock = threading.Lock()
     newly_done = 0
+    last_saved_done = 0
     t0 = time.time()
 
     def save_checkpoint(force: bool = False) -> None:
-        nonlocal newly_done
-        with lock:
-            if not force and (newly_done == 0 or newly_done % 50 != 0):
-                return
-            snap = dict(cache)
-            done_now = newly_done
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cache_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(snap, indent=2, sort_keys=True), encoding="utf-8")
-        tmp.replace(cache_path)
-        elapsed = max(0.1, time.time() - t0)
-        print(f"  [vision] checkpoint saved ({len(snap)} cached, +{done_now} new in {elapsed:.1f}s)", flush=True)
+        nonlocal last_saved_done
+        with write_lock:
+            with lock:
+                if not force and (newly_done == 0 or newly_done - last_saved_done < 50):
+                    return
+                if force and newly_done == last_saved_done:
+                    return
+                snap = dict(cache)
+                done_now = newly_done
+                last_saved_done = newly_done
+            write_json_atomic(cache_path, snap, sort_keys=True)
+            elapsed = max(0.1, time.time() - t0)
+            print(f"  [vision] checkpoint saved ({len(snap)} cached, +{done_now} new in {elapsed:.1f}s)", flush=True)
 
     todo: List[Dict[str, Any]] = []
     results: Dict[str, Dict[str, Any]] = {}
@@ -724,10 +649,14 @@ def run_ambient_vision_pass(
             )
             return lid, norm
         norm = normalize_vision_result(item, raw)
+        should_checkpoint = False
         with lock:
             cache[ck] = norm
             newly_done += 1
-        save_checkpoint(force=False)
+            if newly_done - last_saved_done >= 50:
+                should_checkpoint = True
+        if should_checkpoint:
+            save_checkpoint(force=False)
         return lid, norm
 
     if todo:
@@ -741,13 +670,57 @@ def run_ambient_vision_pass(
     return results
 
 
+def _build_rejection_record(
+    item: Dict[str, Any],
+    vis: Optional[Dict[str, Any]],
+    gate: str,
+    label: str,
+    detail: str,
+) -> Dict[str, Any]:
+    return {
+        "local_id": item["local_id"],
+        "gate": gate,
+        "label": label,
+        "detail": detail,
+        "width": int(item.get("orig_width") or item.get("width") or 0),
+        "height": int(item.get("orig_height") or item.get("height") or 0),
+        "size_kb": round(float(item.get("orig_bytes", 0)) / 1024.0, 1),
+        "sharpness_p99": item.get("sharpness_p99", 0.0),
+        "dhash_hex": item.get("dhash_hex") or "",
+        "caption": (vis or {}).get("display_caption") or item.get("caption") or item["local_id"],
+    }
+
+
+def _describe_technical_rejection(item: Dict[str, Any], tech_reason: str) -> Tuple[str, str]:
+    reason_labels = {
+        "blurry": ("Technical Quality: Blurry", f"sharpness_p99={item.get('sharpness_p99')} (< 95.0)"),
+        "low_res": ("Technical Quality: Low Res", f"{item.get('orig_width')}×{item.get('orig_height')} (< 1280×720)"),
+        "heavy_compression": ("Technical Quality: Heavy Compression", f"{item.get('orig_bytes', 0) // 1024} KB (< 75 KB)"),
+        "extreme_aspect": ("Technical Quality: Extreme Aspect", f"aspect={item.get('aspect_ratio')}"),
+    }
+    return reason_labels.get(tech_reason, (f"Technical Quality: {tech_reason}", tech_reason))
+
+
+@overload
 def select_curated_winners(
     candidates: List[Dict[str, Any]],
     vision_map: Dict[str, Dict[str, Any]],
     usb_originals_dir: Path,
     target_count: Optional[int] = None,
-) -> List[Dict[str, Any]]:
-    """Select diverse, ambient-safe winners; `target_count` optionally caps them with year/channel balancing."""
+    *,
+    return_rejections: bool = False,
+) -> Any: ...
+
+
+def select_curated_winners(
+    candidates: List[Dict[str, Any]],
+    vision_map: Dict[str, Dict[str, Any]],
+    usb_originals_dir: Path,
+    target_count: Optional[int] = None,
+    *,
+    return_rejections: bool = False,
+) -> Any:
+    """Select diverse, ambient-safe winners; optionally return structured rejection records."""
     existing_originals = set()
     if usb_originals_dir.is_dir():
         for p in usb_originals_dir.iterdir():
@@ -755,23 +728,43 @@ def select_curated_winners(
                 existing_originals.add(p.name)
                 existing_originals.add(p.stem)
 
+    order_index = {item["local_id"]: idx for idx, item in enumerate(candidates)}
+    rejections_by_id: Dict[str, Dict[str, Any]] = {}
     qualified: List[Dict[str, Any]] = []
+
     for item in candidates:
         lid = item["local_id"]
         vis = vision_map.get(lid)
         if not vis or not vis.get("ambient_safe"):
+            rejections_by_id[lid] = _build_rejection_record(
+                item,
+                vis,
+                "safety_gate",
+                "Ambient Safety Gate",
+                "Rejected by ambient safety filter before display",
+            )
             continue
         year = (item.get("creation_date") or "")[:4] or "unknown"
         if item.get("orig_width") is not None and item.get("sharpness_p99") is not None:
-            if not passes_technical_quality(
+            ok_tech, tech_reason = passes_technical_quality(
                 item["orig_width"], item["orig_height"], item.get("orig_bytes", 100_000), item["sharpness_p99"]
-            )[0]:
+            )
+            if not ok_tech:
+                label, detail = _describe_technical_rejection(item, tech_reason)
+                rejections_by_id[lid] = _build_rejection_record(item, vis, f"quality_{tech_reason}", label, detail)
                 continue
         if (year.isdigit() and int(year) <= 2017) or item.get("allow_soft_archive"):
             min_score = 7.3
         else:
             min_score = 7.2 if item.get("is_favorite") else 7.5
         if vis["frame_score"] < min_score:
+            rejections_by_id[lid] = _build_rejection_record(
+                item,
+                vis,
+                "score_floor",
+                "Curation Score Floor",
+                f"frame_score={vis['frame_score']} (< {min_score})",
+            )
             continue
 
         has_orig = lid in existing_originals or Path(lid).stem in existing_originals
@@ -791,32 +784,42 @@ def select_curated_winners(
 
     qualified.sort(key=lambda x: (-x["_rank_score"], x.get("creation_date") or "", x["local_id"]))
 
-    # Enforce temporal event diversity + near-duplicate dHash guard
     event_counts: Counter[str] = Counter()
     day_counts: Counter[str] = Counter()
     year_buckets: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     kept_dhashes: List[str] = []
 
     for cand in qualified:
+        lid = cand["local_id"]
+        vis = cand["_vision"]
         dt = parse_iso_dt(cand.get("creation_date"))
         if dt:
             two_hour_slot = f"{dt.strftime('%Y-%m-%d')}_h{dt.hour // 2:02d}"
             day_key = dt.strftime("%Y-%m-%d")
         else:
-            two_hour_slot = f"nodate_{cand['local_id']}"
+            two_hour_slot = f"nodate_{lid}"
             day_key = two_hour_slot
 
-        fscore = cand["_vision"]["frame_score"]
+        fscore = vis["frame_score"]
         max_per_2h = 8 if fscore >= 8.7 else 3
         max_per_day = 14 if fscore >= 8.7 else 5
 
         if event_counts[two_hour_slot] >= max_per_2h:
+            rejections_by_id[lid] = _build_rejection_record(
+                cand, vis, "temporal_slot_cap", "Temporal Event Cap", f"Exceeded {max_per_2h} shots in 2-hour window"
+            )
             continue
         if day_counts[day_key] >= max_per_day:
+            rejections_by_id[lid] = _build_rejection_record(
+                cand, vis, "temporal_day_cap", "Daily Pacing Cap", f"Exceeded {max_per_day} shots on {day_key}"
+            )
             continue
 
         dh = cand.get("dhash_hex") or ""
         if dh and any(hamming_hex(dh, prev) <= 7 for prev in kept_dhashes):
+            rejections_by_id[lid] = _build_rejection_record(
+                cand, vis, "burst_duplicate", "Burst Duplicate (64-bit dHash)", "Hamming distance ≤ 7 from a higher-ranked winner"
+            )
             continue
 
         event_counts[two_hour_slot] += 1
@@ -828,13 +831,14 @@ def select_curated_winners(
     if target_count is None:
         selected = [it for yr in sorted(year_buckets) for it in year_buckets[yr]]
         selected.sort(key=lambda x: (x.get("creation_date") or "", x["local_id"]))
+        if return_rejections:
+            ordered_rej = sorted(rejections_by_id.values(), key=lambda r: order_index.get(r["local_id"], 0))
+            return selected, ordered_rej
         return selected
 
-    # Stratified year allocation so 2019–2026 all shine
-    selected: List[Dict[str, Any]] = []
+    selected = []
     selected_ids: Set[str] = set()
 
-    # Always include scarce early years (2019–2022) first
     for early_yr in sorted(y for y in year_buckets if y <= "2022"):
         for it in year_buckets[early_yr][:16]:
             selected.append(it)
@@ -857,7 +861,6 @@ def select_curated_winners(
     remaining_slots = max(0, target_count - len(selected))
     main_years = sorted(y for y in year_buckets if y > "2022")
     if main_years and remaining_slots > 0:
-        # Proportional + floor quota per year so 2023, 2024, 2025, 2026 are all well represented
         total_avail = sum(len(year_buckets[y]) for y in main_years)
         for yr in main_years:
             avail = year_buckets[yr]
@@ -867,7 +870,6 @@ def select_curated_winners(
                     selected.append(it)
                     selected_ids.add(it["local_id"])
 
-    # Top-up any remaining slots by global rank_score
     if len(selected) < target_count:
         all_diverse = [it for yr in sorted(year_buckets) for it in year_buckets[yr] if it["local_id"] not in selected_ids]
         all_diverse.sort(key=lambda x: -x["_rank_score"])
@@ -877,8 +879,16 @@ def select_curated_winners(
             selected.append(it)
             selected_ids.add(it["local_id"])
 
-    # Sort chronologically newest-first or balanced? Chronological ascending for stable IDs, we'll sequence slides smartly!
+    for it in all_diverse_pool:
+        if it["local_id"] not in selected_ids:
+            rejections_by_id[it["local_id"]] = _build_rejection_record(
+                it, it["_vision"], "target_count_cap", "Target Count Cap", f"Outside top {target_count} balanced selection"
+            )
+
     selected.sort(key=lambda x: (x.get("creation_date") or "", x["local_id"]))
+    if return_rejections:
+        ordered_rej = sorted(rejections_by_id.values(), key=lambda r: order_index.get(r["local_id"], 0))
+        return selected, ordered_rej
     return selected
 
 
@@ -1013,7 +1023,6 @@ def transcode_to_srgb_jpeg(src_path: Path, dst_path: Path, max_dim: int = 2048, 
         if max(im.size) > max_dim:
             im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
         if enhance_thumb:
-            # Subtle optical clarity polish so 640px thumbs sing on 1024x600 / 960x480 screens
             im = ImageEnhance.Contrast(im).enhance(1.03)
             im = ImageEnhance.Color(im).enhance(1.04)
             im = im.filter(ImageFilter.UnsharpMask(radius=1.05, percent=58, threshold=3))
@@ -1025,263 +1034,17 @@ def compute_accent_rgb(img_path: Path) -> List[int]:
     """Extract a rich, balanced ambient glow RGB from the image (avoiding muddy grey or harsh white)."""
     with Image.open(img_path) as im:
         small = im.convert("RGB").resize((24, 24), Image.Resampling.BILINEAR)
-        arr = np.asarray(small, dtype=np.float32)  # (24, 24, 3)
+        arr = np.asarray(small, dtype=np.float32)
     pixels = arr.reshape(-1, 3)
     lum = 0.2126 * pixels[:, 0] + 0.7152 * pixels[:, 1] + 0.0722 * pixels[:, 2]
     sat = pixels.max(axis=1) - pixels.min(axis=1)
     mask = (lum > 28) & (lum < 225) & (sat > 14)
     chosen = pixels[mask] if np.any(mask) else pixels
     med = np.median(chosen, axis=0)
-    # Dampen slightly so ambient glow behind the photo never overpowers the photo itself
     r = int(min(max(round(med[0] * 0.78 + 14), 24), 175))
     g = int(min(max(round(med[1] * 0.78 + 14), 24), 170))
     b = int(min(max(round(med[2] * 0.78 + 16), 26), 180))
     return [r, g, b]
-
-
-def subject_crop_resize(im: Image.Image, target_w: int, target_h: int, focal_xy: List[float]) -> Image.Image:
-    """Scale and crop `im` to `(target_w, target_h)` centered around `focal_xy` without clipping faces."""
-    src_w, src_h = im.size
-    target_ar = target_w / float(target_h)
-    src_ar = src_w / float(src_h)
-
-    fx = min(max(float(focal_xy[0]), 0.05), 0.95)
-    fy = min(max(float(focal_xy[1]), 0.05), 0.95)
-
-    if src_ar > target_ar:
-        # Wider than target: crop horizontally around fx
-        crop_h = src_h
-        crop_w = max(1, int(round(src_h * target_ar)))
-        center_x = fx * src_w
-        left = int(round(center_x - crop_w / 2.0))
-        left = min(max(0, left), src_w - crop_w)
-        box = (left, 0, left + crop_w, crop_h)
-    else:
-        # Taller than target: crop vertically around fy (bias slightly upward to protect heads)
-        crop_w = src_w
-        crop_h = max(1, int(round(src_w / target_ar)))
-        head_safe_fy = max(0.08, fy - 0.04)
-        center_y = head_safe_fy * src_h
-        top = int(round(center_y - crop_h / 2.0))
-        top = min(max(0, top), src_h - crop_h)
-        box = (0, top, crop_w, top + crop_h)
-
-    cropped = im.crop(box)
-    return cropped.resize((target_w, target_h), Image.Resampling.LANCZOS)
-
-
-def compose_gallery_matte(
-    canvas_size: Tuple[int, int],
-    accent_rgb: Any,
-    tiles_with_pos: List[Tuple[Image.Image, int, int]],
-    *,
-    blend: float = 0.14,
-    rx_scale: float = 0.58,
-    ry_scale: float = 0.62,
-) -> Image.Image:
-    """Composite one or more RGB photo tiles onto a #0b0e13 radial gallery matte with shadow and 1px hairline."""
-    cw, ch = canvas_size
-    base_matte = np.array([11.0, 14.0, 19.0], dtype=np.float32)  # #0b0e13
-    rgb_vec = np.asarray(accent_rgb, dtype=np.float32)[:3]
-
-    yy, xx = np.mgrid[0:ch, 0:cw].astype(np.float32)
-    nx = (xx - cw * 0.5) / (cw * rx_scale)
-    ny = (yy - ch * 0.5) / (ch * ry_scale)
-    falloff = np.clip(1.0 - (nx * nx + ny * ny), 0.0, 1.0) ** 1.6
-    bg_arr = base_matte[None, None, :] + falloff[:, :, None] * (rgb_vec[None, None, :] - base_matte[None, None, :]) * blend
-    canvas = Image.fromarray(np.clip(bg_arr, 0, 255).astype(np.uint8), mode="RGB")
-
-    shadow = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
-    for tile, x_left, y_top in tiles_with_pos:
-        block = Image.new("RGBA", tile.size, (0, 0, 0, 118))
-        shadow.paste(block, (x_left, y_top + 8))
-    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=16))
-
-    canvas_rgba = Image.alpha_composite(canvas.convert("RGBA"), shadow)
-    overlay = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-    hairline = (255, 255, 255, 32)
-    for tile, x_left, y_top in tiles_with_pos:
-        canvas_rgba.paste(tile.convert("RGBA"), (x_left, y_top))
-        tw, th = tile.size
-        draw.rectangle([x_left, y_top, x_left + tw - 1, y_top + th - 1], outline=hairline, width=1)
-
-    return Image.alpha_composite(canvas_rgba, overlay).convert("RGB")
-
-
-DEFAULT_DIPTYCH_SIZE = (1920, 1200)
-PORTRAIT_MAX_ASPECT = 0.96
-
-
-def render_diptych_jpeg(
-    left_path: Path,
-    right_path: Path,
-    left_focal: List[float],
-    right_focal: List[float],
-    left_rgb: List[int],
-    right_rgb: List[int],
-    out_path: Path,
-    canvas_size: Tuple[int, int] = DEFAULT_DIPTYCH_SIZE,
-) -> Tuple[int, int]:
-    """Render a crisp 1920x1200 (16:10) side-by-side portrait diptych on a #0b0e13 gallery matte."""
-    cw, ch = canvas_size
-    avg_accent = (np.array(left_rgb, dtype=np.float32) + np.array(right_rgb, dtype=np.float32)) * 0.5
-
-    with Image.open(left_path) as im_l_raw, Image.open(right_path) as im_r_raw:
-        im_l = ImageOps.exif_transpose(im_l_raw).convert("RGB")
-        im_r = ImageOps.exif_transpose(im_r_raw).convert("RGB")
-
-        ar_l = im_l.width / float(im_l.height)
-        ar_r = im_r.width / float(im_r.height)
-        mean_ar = (ar_l + ar_r) * 0.5
-
-        margin_y = int(round(ch * (96.0 / 960.0)))
-        gutter = int(round(cw * (28.0 / 1600.0)))
-        side_margin = int(round(cw * (152.0 / 1600.0)))
-        card_h = ch - margin_y
-        max_card_w = (cw - side_margin - gutter) // 2
-
-        # Preserve natural portrait proportions if both are tall 9:16 shots so zero faces clip
-        ideal_w = int(round(card_h * min(max(mean_ar, 0.64), 0.822)))
-        card_w = min(max_card_w, ideal_w)
-
-        tile_l = subject_crop_resize(im_l, card_w, card_h, left_focal)
-        tile_r = subject_crop_resize(im_r, card_w, card_h, right_focal)
-
-    total_w = card_w * 2 + gutter
-    x_left = (cw - total_w) // 2
-    x_right = x_left + card_w + gutter
-    y_top = (ch - card_h) // 2
-
-    final_rgb = compose_gallery_matte(
-        canvas_size,
-        avg_accent,
-        [(tile_l, x_left, y_top), (tile_r, x_right, y_top)],
-        blend=0.14,
-        rx_scale=0.58,
-        ry_scale=0.62,
-    )
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    final_rgb.save(out_path, format="JPEG", quality=92, subsampling=0, optimize=True)
-    return final_rgb.size
-
-
-def pair_portrait_diptychs(single_records: List[Dict[str, Any]]) -> List[Tuple[Dict[str, Any], Dict[str, Any], float]]:
-    """Pair harmonious portrait winners into museum-grade side-by-side diptychs."""
-    portraits = [r for r in single_records if r["aspect_ratio"] < PORTRAIT_MAX_ASPECT]
-    if len(portraits) < 2:
-        return []
-
-    compatible_palettes = {
-        ("warm_gold", "soft_neutral"),
-        ("soft_neutral", "warm_gold"),
-        ("alpine_cool", "soft_neutral"),
-        ("soft_neutral", "alpine_cool"),
-        ("lush_green", "alpine_cool"),
-        ("alpine_cool", "lush_green"),
-        ("lush_green", "soft_neutral"),
-        ("soft_neutral", "lush_green"),
-        ("warm_gold", "vibrant"),
-        ("vibrant", "warm_gold"),
-    }
-
-    dates = [parse_iso_dt(r.get("creation_date")) for r in portraits]
-    years = []
-    for r, dt in zip(portraits, dates):
-        year = str(r.get("year") or (dt.year if dt else ""))
-        years.append(int(year) if len(year) == 4 and year.isdigit() else None)
-    subjects = [bool(r.get("is_subject")) for r in portraits]
-    channels = [set(r["channels"]) - {"featured"} for r in portraits]
-    colors = np.array([r["accent_rgb"] for r in portraits], dtype=np.float32)
-
-    temporal, thematic, completion = {}, {}, {}
-    for i, a in enumerate(portraits):
-        for j in range(i + 1, len(portraits)):
-            b = portraits[j]
-            ar_diff = abs(a["aspect_ratio"] - b["aspect_ratio"])
-            if ar_diff > 0.28:
-                continue
-            dh_a, dh_b = a.get("dhash_hex"), b.get("dhash_hex")
-            dh_dist = hamming_hex(dh_a, dh_b) if dh_a and dh_b else 64
-            if dh_dist < 11:
-                continue
-
-            same_subject = subjects[i] == subjects[j]
-            same_theme = a["visual_theme"] == b["visual_theme"]
-            shared_ch = channels[i] & channels[j]
-            palettes = a["color_palette"], b["color_palette"]
-            pal_score = 2.0 if palettes[0] == palettes[1] else (1.1 if palettes in compatible_palettes else -1.2)
-            rgb_bonus = max(0.0, 1.5 - float(np.linalg.norm(colors[i] - colors[j])) / 85.0)
-            qual_bonus = (a["frame_score"] + b["frame_score"]) * 0.18
-            if a["resolution_tier"] == b["resolution_tier"]:
-                qual_bonus += 0.5
-            visual = 3.2 * same_theme + 1.8 * bool(shared_ch) + pal_score + rgb_bonus + qual_bonus
-
-            yr_a, yr_b = years[i], years[j]
-            if yr_a is not None and yr_b is not None:
-                yr_pen = min(2.2, abs(yr_a - yr_b) * 0.35)
-            else:
-                yr_pen = 0.8 if yr_a != yr_b else 0.0
-            score = visual - yr_pen
-            completion[i, j] = score if same_subject else score - 1.5
-            if same_subject and ar_diff <= 0.24 and (shared_ch or same_theme) and pal_score >= 0 and score >= 4.2:
-                thematic[i, j] = score
-
-            dt_a, dt_b = dates[i], dates[j]
-            if not (dt_a and dt_b and same_subject and ar_diff <= 0.22):
-                continue
-            sec_apart = abs((dt_a - dt_b).total_seconds())
-            if sec_apart > 180 * 86400 or (sec_apart < 1200 and dh_dist < 14):
-                continue
-            if sec_apart < 180 and a["display_caption"].lower() == b["display_caption"].lower():
-                continue
-            affinity = visual
-            if sec_apart <= 18 * 3600:
-                affinity += 4.2
-            elif sec_apart <= 96 * 3600:
-                affinity += 2.6
-            elif (dt_a.year, dt_a.month) == (dt_b.year, dt_b.month):
-                affinity += 1.1
-            if affinity >= 5.2:
-                temporal[i, j] = affinity
-
-    used: Set[int] = set()
-    matches = []
-    for tier in (temporal, thematic, completion):
-        for (i, j), score in sorted(tier.items(), key=lambda edge: -edge[1]):
-            if i not in used and j not in used:
-                matches.append((i, j, score))
-                used.update((i, j))
-
-    def augment(i: int, j: int) -> bool:
-        for k in reversed(range(len(matches))):
-            u, v, _ = matches[k]
-            for x, y in ((u, v), (v, u)):
-                ix = (min(i, x), max(i, x))
-                jy = (min(j, y), max(j, y))
-                if ix in completion and jy in completion:
-                    matches[k] = (*ix, completion[ix])
-                    matches.append((*jy, completion[jy]))
-                    return True
-        return False
-
-    remaining = [i for i in range(len(portraits)) if i not in used]
-    while len(remaining) >= 2:
-        for i, j in combinations(remaining, 2):
-            if augment(i, j):
-                remaining.remove(i)
-                remaining.remove(j)
-                break
-        else:
-            break
-
-    pairs = []
-    for i, j, score in matches:
-        left, right = portraits[i], portraits[j]
-        if (left.get("creation_date") or "") > (right.get("creation_date") or ""):
-            left, right = right, left
-        pairs.append((left, right, round(score, 3)))
-    return pairs
 
 
 def build_slide_embedding_doc(slide: Dict[str, Any]) -> str:
@@ -1309,325 +1072,6 @@ def build_slide_embedding_doc(slide: Dict[str, Any]) -> str:
         ]
         if part
     )
-
-
-def write_slide_vectors(
-    path: Path,
-    slide_ids: List[str],
-    by_id: dict,
-    *,
-    default_dim: int = EMBEDDING_DIMENSIONS,
-) -> int:
-    indexed = [sid for sid in slide_ids if sid in by_id]
-    matrix = (
-        np.stack([by_id[sid] for sid in indexed])
-        if indexed else np.empty((0, default_dim), dtype=np.float32)
-    )
-    tmp = path.with_suffix(".tmp.npz")
-    np.savez_compressed(tmp, ids=np.array(indexed, dtype=str), vectors=matrix)
-    tmp.replace(path)
-    return len(indexed)
-
-
-def index_album_slides(
-    gateway: LocalGateway,
-    out_dir: Path,
-    slides: List[Dict[str, Any]],
-    *,
-    embed_model: str = EMBEDDING_MODEL,
-    allow_unavailable_endpoint: bool = False,
-) -> int:
-    path = out_dir / "album_embeddings.npz"
-    manifest_path = out_dir / "manifest.json"
-    docs = {s["id"]: build_slide_embedding_doc(s) for s in slides}
-    vectors: Dict[str, np.ndarray] = {}
-    if path.exists() and manifest_path.exists():
-        prev_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        prev_model = prev_manifest.get("embedding_model") or EMBEDDING_MODEL
-        if prev_model == embed_model:
-            previous = prev_manifest.get("slides") or []
-            reusable = {s["id"] for s in previous if docs.get(s["id"]) == build_slide_embedding_doc(s)}
-            with np.load(path, allow_pickle=False) as index:
-                for sid, vec in zip(index["ids"].tolist(), index["vectors"], strict=True):
-                    if sid in reusable:
-                        vectors[sid] = vec
-    pending = [sid for sid in docs if sid not in vectors]
-    for start in range(0, len(pending), 64):
-        batch = pending[start : start + 64]
-        try:
-            if embed_model == EMBEDDING_MODEL:
-                fresh = gateway.embed_texts([docs[sid] for sid in batch])
-            else:
-                fresh = gateway.embed_texts([docs[sid] for sid in batch], model=embed_model)
-        except NoEmbeddingAccounts:
-            print(f"[embeddings] Deferred {len(docs) - len(vectors)} slides: no eligible API account.", flush=True)
-            break
-        except Exception as exc:
-            if allow_unavailable_endpoint:
-                print(f"[embeddings] Deferred {len(docs) - len(vectors)} slides: endpoint unavailable ({exc}).", flush=True)
-                break
-            raise
-        if fresh.ndim == 2 and fresh.shape[0] > 0:
-            fresh_dim = int(fresh.shape[1])
-            vectors = {sid: v for sid, v in vectors.items() if v.shape[0] == fresh_dim}
-        vectors.update(zip(batch, fresh, strict=True))
-    dim = int(next(iter(vectors.values())).shape[0]) if vectors else EMBEDDING_DIMENSIONS
-    return write_slide_vectors(path, list(docs), vectors, default_dim=dim)
-
-
-def _normalize_unit_vec(raw_vec: Any) -> Optional[np.ndarray]:
-    if not isinstance(raw_vec, (list, tuple, np.ndarray)) or len(raw_vec) == 0:
-        return None
-    arr = np.asarray(raw_vec, dtype=np.float32)
-    if arr.ndim != 1 or not np.all(np.isfinite(arr)):
-        return None
-    norm = float(np.linalg.norm(arr))
-    if norm <= 0.0:
-        return None
-    return arr / norm
-
-
-def export_curation_batch(
-    candidates: List[Dict[str, Any]],
-    source_catalog_count: int,
-    batch_path: Path,
-    cache_path: Path,
-    *,
-    vision_model: str,
-    embed_model: str,
-) -> Dict[str, Any]:
-    """Export filtered candidates + 640px thumbnails into a self-contained Colab GPU batch JSON."""
-    cache: Dict[str, Dict[str, Any]] = {}
-    if cache_path.is_file():
-        try:
-            cache = json.loads(cache_path.read_text(encoding="utf-8"))
-        except Exception:
-            cache = {}
-
-    exported_candidates: List[Dict[str, Any]] = []
-    cached_hits = 0
-    for item in candidates:
-        lid = item["local_id"]
-        dhash = item.get("dhash_hex") or ""
-        ck = f"{vision_model}::{lid}::{dhash}"
-        cached_vis = normalize_vision_result(item, cache[ck]) if ck in cache else None
-        if cached_vis is not None:
-            cached_hits += 1
-        meta_hint = build_vision_meta_hint(item)
-        b64 = base64.b64encode(Path(item["thumb_path"]).read_bytes()).decode("ascii")
-        exported_candidates.append(
-            {
-                "local_id": lid,
-                "dhash_hex": dhash,
-                "creation_date": item.get("creation_date"),
-                "aspect_ratio": round(float(item.get("aspect_ratio") or 1.0), 4),
-                "is_favorite": bool(item.get("is_favorite")),
-                "caption": item.get("caption") or "",
-                "scene_tags": list(item.get("scene_tags") or []),
-                "aesthetic_score": item.get("aesthetic_score"),
-                "meta_hint": meta_hint,
-                "user_prompt": build_vision_user_prompt(meta_hint),
-                "thumb_jpeg_b64": b64,
-                "cached_vision": cached_vis,
-            }
-        )
-
-    batch_payload = {
-        "format": BATCH_FORMAT_V1,
-        "schema_version": 1,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "vision_model": vision_model,
-        "embedding_model": embed_model,
-        "system_prompt": AMBIENT_SYSTEM_PROMPT,
-        "source_catalog_count": source_catalog_count,
-        "candidate_count": len(exported_candidates),
-        "cached_vision_count": cached_hits,
-        "uncached_vision_count": len(exported_candidates) - cached_hits,
-        "candidates": exported_candidates,
-    }
-    batch_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = batch_path.with_suffix(batch_path.suffix + ".tmp")
-    tmp.write_text(json.dumps(batch_payload, indent=2), encoding="utf-8")
-    tmp.replace(batch_path)
-    return {
-        "batch_path": str(batch_path),
-        "format": BATCH_FORMAT_V1,
-        "source_catalog_count": source_catalog_count,
-        "candidate_count": len(exported_candidates),
-        "cached_vision_count": cached_hits,
-        "uncached_vision_count": len(exported_candidates) - cached_hits,
-        "vision_model": vision_model,
-        "embedding_model": embed_model,
-    }
-
-
-def load_imported_curation_results(
-    results_path: Path,
-    candidates: List[Dict[str, Any]],
-    cache_path: Path,
-    *,
-    fallback_vision_model: str,
-    fallback_embed_model: str,
-) -> Dict[str, Any]:
-    """Validate an offline Colab GPU results JSON, update ambient_vision_cache.json, and extract embeddings."""
-    if not results_path.is_file():
-        raise FileNotFoundError(f"Colab results file not found: {results_path}")
-    payload = json.loads(results_path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict) or payload.get("format") != RESULTS_FORMAT_V1:
-        raise ValueError(
-            f"Unsupported curation results format in {results_path}: expected {RESULTS_FORMAT_V1!r}, "
-            f"got {payload.get('format') if isinstance(payload, dict) else type(payload).__name__!r}"
-        )
-    raw_results = payload.get("results")
-    if not isinstance(raw_results, dict):
-        raise ValueError(f"Invalid {RESULTS_FORMAT_V1} payload in {results_path}: 'results' must be an object")
-
-    vision_model = str(payload.get("vision_model") or fallback_vision_model).strip() or fallback_vision_model
-    embed_model = str(payload.get("embedding_model") or fallback_embed_model).strip() or fallback_embed_model
-
-    cache: Dict[str, Dict[str, Any]] = {}
-    if cache_path.is_file():
-        try:
-            cache = json.loads(cache_path.read_text(encoding="utf-8"))
-        except Exception:
-            cache = {}
-
-    vision_map: Dict[str, Dict[str, Any]] = {}
-    photo_embeddings: Dict[str, np.ndarray] = {}
-    inferred_dim: Optional[int] = None
-    imported_vision_count = 0
-    cached_hits = 0
-    cache_dirty = False
-
-    for item in candidates:
-        lid = item["local_id"]
-        dhash = item.get("dhash_hex") or ""
-        ck = f"{vision_model}::{lid}::{dhash}"
-        entry = raw_results.get(lid)
-        if isinstance(entry, dict):
-            entry_dhash = str(entry.get("dhash_hex") or "")
-            if entry_dhash and dhash and entry_dhash != dhash:
-                entry = None
-
-        if isinstance(entry, dict):
-            raw_vis = entry.get("vision") if isinstance(entry.get("vision"), dict) else entry
-            norm = normalize_vision_result(item, raw_vis)
-            vision_map[lid] = norm
-            if cache.get(ck) != norm:
-                cache[ck] = norm
-                cache_dirty = True
-            imported_vision_count += 1
-
-            vec = _normalize_unit_vec(entry.get("embedding"))
-            if vec is not None:
-                if inferred_dim is None:
-                    inferred_dim = int(vec.shape[0])
-                elif int(vec.shape[0]) != inferred_dim:
-                    raise ValueError(
-                        f"Inconsistent embedding dimension for {lid}: expected {inferred_dim}, got {vec.shape[0]}"
-                    )
-                photo_embeddings[lid] = vec
-        elif ck in cache:
-            vision_map[lid] = normalize_vision_result(item, cache[ck])
-            cached_hits += 1
-        else:
-            vision_map[lid] = normalize_vision_result(
-                item,
-                {"ambient_safe": False, "frame_score": 1.0, "channels": [], "display_caption": ""},
-            )
-
-    slide_embeddings: Dict[str, np.ndarray] = {}
-    raw_slide_embs = payload.get("slide_embeddings")
-    if isinstance(raw_slide_embs, dict):
-        for sid, raw_vec in raw_slide_embs.items():
-            vec = _normalize_unit_vec(raw_vec)
-            if vec is None:
-                continue
-            if inferred_dim is None:
-                inferred_dim = int(vec.shape[0])
-            elif int(vec.shape[0]) != inferred_dim:
-                raise ValueError(
-                    f"Inconsistent slide embedding dimension for {sid}: expected {inferred_dim}, got {vec.shape[0]}"
-                )
-            slide_embeddings[str(sid)] = vec
-
-    if cache_dirty:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cache_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(cache, indent=2, sort_keys=True), encoding="utf-8")
-        tmp.replace(cache_path)
-
-    declared_dim = payload.get("embedding_dimensions")
-    dim = int(inferred_dim or (int(declared_dim) if isinstance(declared_dim, int) and declared_dim > 0 else EMBEDDING_DIMENSIONS))
-    return {
-        "vision_model": vision_model,
-        "embedding_model": embed_model,
-        "embedding_dimensions": dim,
-        "vision_map": vision_map,
-        "photo_embeddings": photo_embeddings,
-        "slide_embeddings": slide_embeddings,
-        "imported_vision_count": imported_vision_count,
-        "vision_cached_hits": cached_hits,
-    }
-
-
-def index_slides_from_imported_results(
-    out_dir: Path,
-    slides: List[Dict[str, Any]],
-    single_records: List[Dict[str, Any]],
-    photo_embeddings: Dict[str, np.ndarray],
-    slide_embeddings: Dict[str, np.ndarray],
-    *,
-    embed_model: str,
-    default_dim: int,
-) -> Tuple[int, int]:
-    """Write album_embeddings.npz from offline Colab vectors (reusing valid prior vectors & synthesizing diptychs)."""
-    path = out_dir / "album_embeddings.npz"
-    manifest_path = out_dir / "manifest.json"
-    docs = {s["id"]: build_slide_embedding_doc(s) for s in slides}
-    lid_by_pid = {rec["id"]: rec["local_id"] for rec in single_records}
-    vectors: Dict[str, np.ndarray] = {}
-
-    if path.exists() and manifest_path.exists():
-        prev_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        prev_model = prev_manifest.get("embedding_model") or EMBEDDING_MODEL
-        if prev_model == embed_model:
-            reusable = {
-                s["id"]
-                for s in (prev_manifest.get("slides") or [])
-                if docs.get(s["id"]) == build_slide_embedding_doc(s)
-            }
-            with np.load(path, allow_pickle=False) as index:
-                for sid, vec in zip(index["ids"].tolist(), index["vectors"], strict=True):
-                    if sid in reusable and (not default_dim or vec.shape[0] == default_dim):
-                        vectors[sid] = vec.astype(np.float32)
-
-    for slide in slides:
-        sid = slide["id"]
-        if sid in slide_embeddings:
-            vectors[sid] = slide_embeddings[sid]
-            continue
-        if slide.get("kind") == "single":
-            lid = lid_by_pid.get(slide.get("photo_id") or sid)
-            if lid and lid in photo_embeddings:
-                vectors[sid] = photo_embeddings[lid]
-        elif slide.get("kind") == "diptych":
-            members = slide.get("member_ids") or []
-            member_vecs = [
-                photo_embeddings[lid_by_pid[mid]]
-                for mid in members
-                if mid in lid_by_pid and lid_by_pid[mid] in photo_embeddings
-            ]
-            if len(member_vecs) == len(members) and member_vecs:
-                combined = np.sum(np.stack(member_vecs), axis=0)
-                norm = float(np.linalg.norm(combined))
-                if norm > 0.0:
-                    vectors[sid] = (combined / norm).astype(np.float32)
-
-    actual_dim = int(next(iter(vectors.values())).shape[0]) if vectors else int(default_dim)
-    vectors = {sid: v for sid, v in vectors.items() if v.shape[0] == actual_dim}
-    count = write_slide_vectors(path, list(docs), vectors, default_dim=actual_dim)
-    return count, actual_dim
 
 
 def interleave_slides_for_frame(slides: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1661,115 +1105,6 @@ def interleave_slides_for_frame(slides: List[Dict[str, Any]]) -> List[Dict[str, 
                 best_idx = idx
         result.append(pool.pop(best_idx))
     return result
-
-
-def diptych_resolution_tier(left: Dict[str, Any], right: Dict[str, Any]) -> str:
-    tiers = {left.get("resolution_tier"), right.get("resolution_tier")}
-    if tiers == {"full_2048"}:
-        return "full_2048"
-    if "full_2048" in tiers:
-        return "mixed_2048"
-    return "sub_hd" if "sub_hd" in tiers else "thumb_640"
-
-
-def build_diptych_slide_record(
-    did: str, dfname: str, left: Dict[str, Any], right: Dict[str, Any],
-    pair_affinity: float, dw: int, dh: int,
-) -> Dict[str, Any]:
-    merged_channels = list(dict.fromkeys(left["channels"] + right["channels"]))
-    avg_fscore = round((left["frame_score"] + right["frame_score"]) / 2.0, 2)
-    if avg_fscore >= 8.5 and "featured" not in merged_channels:
-        merged_channels.insert(0, "featured")
-    elif avg_fscore < 8.5:
-        merged_channels = [c for c in merged_channels if c != "featured"]
-    merged_channels.append("diptychs")
-
-    avg_rgb = [
-        int(round((left["accent_rgb"][k] + right["accent_rgb"][k]) / 2.0))
-        for k in range(3)
-    ]
-
-    dip_date = " · ".join(dict.fromkeys(label for label in (left.get("date_label"), right.get("date_label")) if label))
-
-    primary = left if left["frame_score"] >= right["frame_score"] else right
-    secondary = right if primary is left else left
-    if left["visual_theme"] == right["visual_theme"] or (left["creation_date"] or "")[:10] == (right["creation_date"] or "")[:10]:
-        dip_caption = primary["display_caption"]
-    else:
-        dip_caption = f"{left['display_caption']} · {right['display_caption']}"
-        if len(dip_caption) > 64:
-            dip_caption = primary["display_caption"]
-
-    return {
-        "id": did,
-        "kind": "diptych",
-        "in_default_frame": True,
-        "member_ids": [left["id"], right["id"]],
-        "src": f"/diptychs/{dfname}",
-        "rel_path": f"diptychs/{dfname}",
-        "width": dw,
-        "height": dh,
-        "aspect_ratio": round(dw / float(dh), 4),
-        "orientation": "landscape",
-        "resolution_tier": diptych_resolution_tier(left, right),
-        "creation_date": primary["creation_date"],
-        "year": primary.get("year", ""),
-        "month_day": primary.get("month_day", ""),
-        "date_label": dip_date,
-        "age_badge": primary.get("age_badge") or secondary.get("age_badge") or "",
-        "is_subject": bool(left.get("is_subject") or right.get("is_subject")),
-        "is_favorite": bool(left.get("is_favorite") or right.get("is_favorite")),
-        "frame_score": avg_fscore,
-        "pair_affinity": pair_affinity,
-        "channels": merged_channels,
-        "color_palette": primary["color_palette"],
-        "visual_theme": primary["visual_theme"],
-        "display_caption": dip_caption,
-        "search_detail": f"{left['display_caption']}; {left.get('search_detail') or ''} | {right['display_caption']}; {right.get('search_detail') or ''}",
-        "tags": list(dict.fromkeys((left.get("tags") or []) + (right.get("tags") or [])))[:14],
-        "accent_rgb": avg_rgb,
-    }
-
-
-def rerender_manifest_diptychs(
-    album_dir: Path,
-    photo_by_id: Dict[str, Dict[str, Any]],
-    slides: List[Dict[str, Any]],
-    *,
-    only_changed_ids: Optional[Set[str]] = None,
-    force_rebuild: bool = False,
-) -> int:
-    """Re-render missing or upgraded `1920x1200` diptych JPEGs in place."""
-    rebuilt = 0
-    for slide in slides:
-        if slide.get("kind") != "diptych":
-            continue
-        members = slide.get("member_ids") or []
-        if len(members) < 2 or members[0] not in photo_by_id or members[1] not in photo_by_id:
-            continue
-        left_id, right_id = members[0], members[1]
-        rel = slide.get("rel_path") or slide["src"].lstrip("/")
-        dip_dst = album_dir / rel
-        if only_changed_ids is not None:
-            if left_id not in only_changed_ids and right_id not in only_changed_ids:
-                continue
-        elif not force_rebuild and dip_dst.is_file():
-            continue
-        lp, rp = photo_by_id[left_id], photo_by_id[right_id]
-        w, h = render_diptych_jpeg(
-            album_dir / lp["rel_path"],
-            album_dir / rp["rel_path"],
-            lp["focal_xy"],
-            rp["focal_xy"],
-            lp["accent_rgb"],
-            rp["accent_rgb"],
-            dip_dst,
-        )
-        slide["width"], slide["height"] = w, h
-        slide["aspect_ratio"] = round(w / h, 4)
-        slide["resolution_tier"] = diptych_resolution_tier(lp, rp)
-        rebuilt += 1
-    return rebuilt
 
 
 def upgrade_originals_in_place(
@@ -1839,6 +1174,10 @@ def upgrade_originals_in_place(
     return len(upgraded_ids)
 
 
+def _is_loopback_url(url: str) -> bool:
+    return url_origin(url)[1] in {"127.0.0.1", "localhost", "::1"}
+
+
 def resolve_backend_config(args: argparse.Namespace) -> Dict[str, Any]:
     export_batch = getattr(args, "export_batch", None)
     import_results = getattr(args, "import_results", None)
@@ -1850,7 +1189,9 @@ def resolve_backend_config(args: argparse.Namespace) -> Dict[str, Any]:
     else:
         backend = "openai"
 
-    explicit_embed_url = getattr(args, "embed_base_url", None) or os.environ.get("EMBED_BASE_URL")
+    explicit_api_key = getattr(args, "api_key", None)
+    configured_openai_base = os.environ.get("OPENAI_BASE_URL") or PROFILE.get("openai_base_url")
+
     if backend == "colab":
         vision_base_url = (
             getattr(args, "vision_base_url", None)
@@ -1860,12 +1201,13 @@ def resolve_backend_config(args: argparse.Namespace) -> Dict[str, Any]:
             or PROFILE.get("colab_base_url")
             or DEFAULT_COLAB_GATEWAY
         )
-        embed_base_url = (
-            explicit_embed_url
+        explicit_embed_url = (
+            getattr(args, "embed_base_url", None)
+            or os.environ.get("EMBED_BASE_URL")
             or os.environ.get("COLAB_EMBED_BASE_URL")
             or PROFILE.get("embed_base_url")
-            or vision_base_url
         )
+        embed_base_url = explicit_embed_url or vision_base_url
         vision_model = (
             getattr(args, "model", None)
             or os.environ.get("VISION_MODEL")
@@ -1880,26 +1222,24 @@ def resolve_backend_config(args: argparse.Namespace) -> Dict[str, Any]:
             or PROFILE.get("colab_embed_model")
             or DEFAULT_COLAB_EMBED_MODEL
         )
-        api_key = getattr(args, "api_key", None)
-        if api_key is None:
-            api_key = (
-                os.environ.get("COLAB_API_KEY")
-                or PROFILE.get("colab_api_key")
-                or os.environ.get("OPENAI_API_KEY")
-                or PROFILE.get("openai_api_key")
-                or ""
-            )
+        allow_openai_custom_vision = False
+        allow_openai_custom_embed = False
         workers = getattr(args, "workers", None) or 8
     else:
+        explicit_vision_override = getattr(args, "vision_base_url", None) or os.environ.get("VISION_BASE_URL")
+        explicit_gateway_arg = getattr(args, "gateway", None)
         vision_base_url = (
-            getattr(args, "vision_base_url", None)
-            or getattr(args, "gateway", None)
-            or os.environ.get("VISION_BASE_URL")
-            or os.environ.get("OPENAI_BASE_URL")
-            or PROFILE.get("openai_base_url")
+            explicit_vision_override
+            or explicit_gateway_arg
+            or configured_openai_base
             or DEFAULT_GATEWAY
         )
-        embed_base_url = explicit_embed_url or PROFILE.get("embed_base_url") or vision_base_url
+        explicit_embed_url = (
+            getattr(args, "embed_base_url", None)
+            or os.environ.get("EMBED_BASE_URL")
+            or PROFILE.get("embed_base_url")
+        )
+        embed_base_url = explicit_embed_url or vision_base_url
         vision_model = (
             getattr(args, "model", None)
             or os.environ.get("VISION_MODEL")
@@ -1912,24 +1252,69 @@ def resolve_backend_config(args: argparse.Namespace) -> Dict[str, Any]:
             or PROFILE.get("embed_model")
             or EMBEDDING_MODEL
         )
-        api_key = getattr(args, "api_key", None)
-        if api_key is None:
-            api_key = os.environ.get("OPENAI_API_KEY") or PROFILE.get("openai_api_key") or ""
+        allow_openai_custom_vision = bool(
+            not explicit_vision_override
+            and (
+                (configured_openai_base and url_origin(str(vision_base_url)) == url_origin(str(configured_openai_base)))
+                or (explicit_gateway_arg and _is_loopback_url(str(vision_base_url)))
+            )
+        )
+        allow_openai_custom_embed = bool(
+            (not explicit_embed_url and allow_openai_custom_vision)
+            or (
+                configured_openai_base
+                and url_origin(str(embed_base_url)) == url_origin(str(configured_openai_base))
+                and not getattr(args, "embed_base_url", None)
+                and not os.environ.get("EMBED_BASE_URL")
+            )
+        )
         workers = getattr(args, "workers", None) or 28
+
+    vision_base_str = str(vision_base_url)
+    embed_base_str = str(embed_base_url)
+
+    api_key = resolve_api_key_for_url(
+        vision_base_str,
+        explicit_api_key=explicit_api_key,
+        backend=backend,
+        profile=PROFILE,
+        allow_openai_key_for_custom_base=allow_openai_custom_vision,
+    )
+    if explicit_api_key is not None and (
+        explicit_api_key == ""
+        or url_origin(embed_base_str) == url_origin(vision_base_str)
+        or is_openai_api_url(embed_base_str) == is_openai_api_url(vision_base_str)
+    ):
+        embed_explicit_key: Optional[str] = explicit_api_key
+    else:
+        embed_explicit_key = None
+
+    embed_api_key = resolve_api_key_for_url(
+        embed_base_str,
+        explicit_api_key=embed_explicit_key,
+        backend=backend,
+        profile=PROFILE,
+        allow_openai_key_for_custom_base=allow_openai_custom_embed,
+    )
 
     return {
         "backend": backend,
-        "vision_base_url": str(vision_base_url),
-        "embed_base_url": str(embed_base_url),
+        "vision_base_url": vision_base_str,
+        "embed_base_url": embed_base_str,
         "explicit_embed_url": bool(explicit_embed_url),
         "vision_model": str(vision_model),
         "embed_model": str(embed_model),
-        "api_key": str(api_key),
+        "api_key": api_key,
+        "embed_api_key": embed_api_key,
         "workers": int(workers),
     }
 
 
-def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
+def run_pipeline(
+    args: argparse.Namespace,
+    *,
+    rejections_out: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     if args.upgrade_originals:
         count = upgrade_originals_in_place(args.out_dir, args.usb_originals, args.usb_daemon_dir)
         return {"upgraded": count}
@@ -1970,7 +1355,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         base_url=cfg["vision_base_url"],
         token=cfg["api_key"],
         embed_base_url=cfg["embed_base_url"],
-        embed_token=cfg["api_key"],
+        embed_token=cfg["embed_api_key"],
         backend=cfg["backend"],
     )
     imported_bundle: Optional[Dict[str, Any]] = None
@@ -2004,12 +1389,15 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     print(f"[stage 2] Ambient safety gate passed {safe_total} / {len(candidates)} candidates", flush=True)
 
     target = min(args.target_count or safe_total, safe_total) if args.limit else args.target_count
-    winners = select_curated_winners(
+    winners, rejections = select_curated_winners(
         candidates=candidates,
         vision_map=vision_map,
         usb_originals_dir=args.usb_originals,
         target_count=target,
+        return_rejections=True,
     )
+    if rejections_out is not None:
+        rejections_out.extend(rejections)
     print(f"[stage 3] Selected {len(winners)} temporally diverse winners across years", flush=True)
 
     out_dir: Path = args.out_dir
@@ -2034,7 +1422,6 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             print(f"[stage 4] Pulling {len(missing_usb)} originals from connected iPhone via USBCameraBridge...", flush=True)
             ipc_resolved = request_usb_originals_ipc(args.usb_daemon_dir, missing_usb, usb_download_cache)
 
-    # Clean stale files from previous runs if rebuilding full album
     expected_photo_files: Set[str] = set()
     single_records: List[Dict[str, Any]] = []
 
@@ -2097,7 +1484,6 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         if existing_f.name not in expected_photo_files:
             existing_f.unlink(missing_ok=True)
 
-    # Stage 5: Pair compatible portrait winners into 1920x1200 museum diptychs
     paired = pair_portrait_diptychs(single_records)
     print(f"[stage 5] Rendering {len(paired)} side-by-side 1920x1200 portrait diptychs...", flush=True)
 
@@ -2162,7 +1548,6 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
 
     sequenced_slides = interleave_slides_for_frame(frame_slides_raw)
 
-    # Stage 6: Build Semantic Search Embeddings
     embeddings_path = out_dir / "album_embeddings.npz"
     if imported_bundle is not None:
         print(
@@ -2190,8 +1575,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         with np.load(embeddings_path, allow_pickle=False) as emb_npz:
             embed_dim = int(emb_npz["vectors"].shape[1]) if emb_npz["vectors"].ndim == 2 else EMBEDDING_DIMENSIONS
 
-    # Compute total vision tokens across entire cache + fresh calls for transparent reporting
-    full_cache = json.loads(args.cache.read_text(encoding="utf-8")) if args.cache.is_file() else {}
+    full_cache = read_json_dict(args.cache)
     cached_prompt_toks = sum(int((v.get("_usage") or {}).get("prompt_tokens") or 0) for v in full_cache.values())
     cached_comp_toks = sum(int((v.get("_usage") or {}).get("completion_tokens") or 0) for v in full_cache.values())
 
@@ -2207,7 +1591,6 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         {"id": "on_this_day", "name": "This Season", "description": "Memories captured around this week and month across past years"},
     ]
 
-    # Strip internal dhash from public manifest
     clean_photos = [{k: v for k, v in p.items() if k != "dhash_hex"} for p in single_records]
 
     year_dist = dict(sorted(Counter(p["year"] for p in clean_photos).items()))
