@@ -99,14 +99,39 @@ def update(argv: List[str]) -> int:
     return 0 if report["ok"] else 1
 
 
+def _background_update_check() -> None:
+    from echoframe.update import get_update_status, maybe_trigger_auto_update
+
+    status = get_update_status()
+    if status.update_available:
+        maybe_trigger_auto_update(status)
+
+
 def _maybe_print_tty_update_notice() -> None:
     if not sys.stderr.isatty():
         return
-    from echoframe.update import get_update_status, is_update_check_disabled, mark_update_notified
+    from echoframe.update import (
+        get_update_status,
+        is_update_check_disabled,
+        mark_update_notified,
+        maybe_trigger_auto_update,
+        parse_version_tuple,
+    )
 
     if is_update_check_disabled():
         return
     upd = get_update_status(cached_only=True)
+    if upd.auto_updated_to and parse_version_tuple(upd.auto_updated_to) > parse_version_tuple(
+        upd.current_version
+    ):
+        print(
+            f"Updated echoframe to v{upd.auto_updated_to} in the background (active on next run).",
+            file=sys.stderr,
+        )
+        mark_update_notified(upd.auto_updated_to)
+        return
+    if upd.update_available:
+        maybe_trigger_auto_update(upd)
     if upd.should_notify and upd.latest_version:
         print(
             f"Update available: echoframe v{upd.current_version} -> v{upd.latest_version} "
@@ -141,24 +166,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("args", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     args = p.parse_args(argv)
 
-    suppress_notice = (
+    suppress_bg_check = (
         args.command in ("update", "demo")
-        or "--json" in args.args
         or "-h" in args.args
         or "--help" in args.args
     )
+    suppress_notice = suppress_bg_check or "--json" in args.args
     bg_update_thread: Optional[threading.Thread] = None
-    if not suppress_notice and sys.stderr.isatty():
-        from echoframe.update import get_update_status, is_update_check_disabled
+    if not suppress_bg_check:
+        from echoframe.update import is_update_check_disabled
 
         if not is_update_check_disabled():
-            bg_update_thread = threading.Thread(target=get_update_status, daemon=True)
+            bg_update_thread = threading.Thread(target=_background_update_check, daemon=True)
             bg_update_thread.start()
 
     code = COMMANDS[args.command][0](args.args)
+    if bg_update_thread is not None:
+        bg_update_thread.join(timeout=0.05)
     if not suppress_notice and sys.stderr.isatty():
-        if bg_update_thread is not None:
-            bg_update_thread.join(timeout=0.05)
         _maybe_print_tty_update_notice()
     return code
 

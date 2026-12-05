@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 import urllib.error
@@ -23,6 +24,8 @@ class _FakeTTY(io.StringIO):
 def _clear_disable_envs(monkeypatch: pytest.MonkeyPatch) -> None:
     for var in (
         "ECHOFRAME_NO_UPDATE_CHECK",
+        "ECHOFRAME_NO_AUTO_UPDATE",
+        "DISABLE_AUTOUPDATER",
         "NO_UPDATE_NOTIFIER",
         "CI",
         "PYTEST_CURRENT_TEST",
@@ -309,12 +312,44 @@ def test_run_update_check_only_and_install_kinds(
     assert check_res["upgrade_command"] == f"pip install -U {update.GITHUB_INSTALL_SPEC}"
     assert cache_path.is_file()
 
-    # uvx returns clean manual_action_required and clears cache
-    uvx_res = update.run_update(install_kind="uvx")
+    ran_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        ran_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="echoframe 9.9.9\n", stderr="")
+
+    # uvx refreshes via --refresh-package + --from _install_spec() (never bare PyPI echoframe)
+    with (
+        mock.patch(
+            "echoframe.update.shutil.which",
+            side_effect=lambda name: "/usr/bin/uvx" if name == "uvx" else None,
+        ),
+        mock.patch("echoframe.update.subprocess.run", side_effect=fake_run),
+    ):
+        uvx_res = update.run_update(install_kind="uvx")
     assert uvx_res["ok"] is True
-    assert uvx_res["manual_action_required"] is True
+    assert uvx_res["updated"] is True
+    assert uvx_res["version"] == "9.9.9"
     assert uvx_res["upgrade_command"] == f"uvx --refresh --from {update.GITHUB_INSTALL_SPEC} echoframe"
+    assert ran_cmds == [
+        [
+            "/usr/bin/uvx",
+            "--refresh-package",
+            "echoframe",
+            "--from",
+            update.GITHUB_INSTALL_SPEC,
+            "echoframe",
+            "--version",
+        ]
+    ]
     assert not cache_path.exists()
+
+    # homebrew returns manual_action_required without invoking pip
+    brew_res = update.run_update(install_kind="homebrew")
+    assert brew_res["ok"] is True
+    assert brew_res["updated"] is False
+    assert brew_res["manual_action_required"] is True
+    assert brew_res["upgrade_command"] == "brew upgrade echoframe"
 
     # git install with uv available
     repo = tmp_path / "echoframe"
@@ -322,11 +357,7 @@ def test_run_update_check_only_and_install_kinds(
     (repo / "pyproject.toml").write_text('[project]\nname = "echoframe"\nversion = "0.2.0"\n')
     update._write_update_cache_file(cache_path, {"latest_version": "0.2.0"})
 
-    ran_cmds: list[list[str]] = []
-
-    def fake_run(cmd, **_kwargs):
-        ran_cmds.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, stdout="Already up to date.", stderr="")
+    ran_cmds.clear()
 
     with (
         mock.patch(
@@ -557,3 +588,557 @@ def test_cli_tty_notice_and_json_suppression(
     ):
         assert cli.main(["ad-check"]) == 0
     assert disabled_err.getvalue() == ""
+
+
+def test_is_auto_update_disabled_and_homebrew_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_disable_envs(monkeypatch)
+    assert update.is_auto_update_disabled() is False
+
+    for env_var in (
+        "ECHOFRAME_NO_AUTO_UPDATE",
+        "DISABLE_AUTOUPDATER",
+        "ECHOFRAME_NO_UPDATE_CHECK",
+        "NO_UPDATE_NOTIFIER",
+        "CI",
+    ):
+        monkeypatch.setenv(env_var, "1")
+        assert update.is_auto_update_disabled() is True
+        monkeypatch.setenv(env_var, "0")
+        assert update.is_auto_update_disabled() is False
+        monkeypatch.delenv(env_var)
+
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/test_update.py::test_x")
+    assert update.is_auto_update_disabled() is True
+    assert update.is_auto_update_disabled(allow_in_tests=True) is False
+
+    plain_dir = tmp_path / "plain"
+    plain_dir.mkdir()
+    for brew_exe in (
+        "/opt/homebrew/Cellar/echoframe/0.1.0/libexec/bin/python",
+        "/usr/local/Cellar/echoframe/0.1.0/libexec/bin/python",
+        "/home/linuxbrew/.linuxbrew/Cellar/echoframe/0.1.0/libexec/bin/python",
+    ):
+        assert update.detect_install_kind(repo_dir=plain_dir, executable=brew_exe) == "homebrew"
+        assert update.format_upgrade_command(repo_dir=plain_dir, executable=brew_exe) == "brew upgrade echoframe"
+
+
+def test_auto_update_skips_git_homebrew_and_unwritable_pip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_disable_envs(monkeypatch)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+
+    git_repo = tmp_path / "repo"
+    (git_repo / ".git").mkdir(parents=True)
+    assert update.can_auto_update(repo_dir=git_repo, allow_in_tests=True) is False
+    assert update.can_auto_update(install_kind="homebrew", allow_in_tests=True) is False
+
+    writable_venv = tmp_path / "writable_venv"
+    (writable_venv / "lib" / "python3.12" / "site-packages").mkdir(parents=True)
+    writable_py = writable_venv / "bin" / "python"
+    writable_py.parent.mkdir(parents=True)
+    writable_py.write_text("", encoding="utf-8")
+    assert update.can_auto_update(install_kind="pip", executable=str(writable_py), allow_in_tests=True) is True
+
+    # Unwritable pip prefix must be skipped
+    with mock.patch("echoframe.update.os.access", return_value=False):
+        assert update.can_auto_update(install_kind="pip", executable=str(writable_py), allow_in_tests=True) is False
+        status = update.UpdateStatus(
+            current_version="0.1.0",
+            latest_version="0.2.0",
+            update_available=True,
+            install_kind="pip",
+        )
+        with mock.patch("echoframe.update.subprocess.Popen") as popen_mock:
+            assert (
+                update.maybe_trigger_auto_update(
+                    status,
+                    install_kind="pip",
+                    executable=str(writable_py),
+                    allow_in_tests=True,
+                )
+                is False
+            )
+            popen_mock.assert_not_called()
+
+        with mock.patch("echoframe.update.subprocess.run") as run_mock:
+            res = update.run_background_auto_update(
+                install_kind="pip",
+                executable=str(writable_py),
+                target_version="0.2.0",
+                current_version="0.1.0",
+            )
+            assert res["skipped"] is True
+            assert res["reason"] == "unsupported_install_kind:pip"
+            run_mock.assert_not_called()
+
+    # git & homebrew never spawn or apply
+    for blocked_kind in ("git", "homebrew"):
+        status = update.UpdateStatus(
+            current_version="0.1.0",
+            latest_version="0.2.0",
+            update_available=True,
+            install_kind=blocked_kind,
+        )
+        with mock.patch("echoframe.update.subprocess.Popen") as popen_mock:
+            assert (
+                update.maybe_trigger_auto_update(
+                    status,
+                    repo_dir=git_repo if blocked_kind == "git" else None,
+                    install_kind=blocked_kind,
+                    allow_in_tests=True,
+                )
+                is False
+            )
+            popen_mock.assert_not_called()
+        with mock.patch("echoframe.update.subprocess.run") as run_mock:
+            res = update.run_background_auto_update(
+                repo_dir=git_repo if blocked_kind == "git" else None,
+                install_kind=blocked_kind,
+                target_version="0.2.0",
+                current_version="0.1.0",
+            )
+            assert res["skipped"] is True
+            run_mock.assert_not_called()
+
+
+def test_maybe_trigger_auto_update_spawn_cooldown_and_windows_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_disable_envs(monkeypatch)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+
+    now = 1_700_000_000.0
+    status = update.UpdateStatus(
+        current_version="0.1.0",
+        latest_version="0.2.0",
+        update_available=True,
+        install_kind="uvx",
+    )
+
+    with mock.patch("echoframe.update.subprocess.Popen") as popen_mock:
+        triggered = update.maybe_trigger_auto_update(
+            status,
+            install_kind="uvx",
+            allow_in_tests=True,
+            now_fn=lambda: now,
+        )
+    assert triggered is True
+    popen_mock.assert_called_once()
+    cmd = popen_mock.call_args.args[0]
+    kwargs = popen_mock.call_args.kwargs
+    assert cmd == [sys.executable, "-m", "echoframe.update", "--background-apply"]
+    assert kwargs["stdin"] == subprocess.DEVNULL
+    assert kwargs["stdout"] == subprocess.DEVNULL
+    assert kwargs["stderr"] == subprocess.DEVNULL
+    assert kwargs["env"]["ECHOFRAME_NO_AUTO_UPDATE"] == "1"
+    assert kwargs["env"]["ECHOFRAME_NO_UPDATE_CHECK"] == "1"
+    assert kwargs["env"]["DISABLE_AUTOUPDATER"] == "1"
+    if os.name == "nt":
+        assert kwargs["creationflags"] != 0
+    else:
+        assert kwargs["start_new_session"] is True
+
+    saved = json.loads(update.get_update_check_cache_path().read_text(encoding="utf-8"))
+    assert saved["auto_update_attempted_version"] == "0.2.0"
+    assert saved["auto_update_attempted_ts"] == now
+
+    # Within 6-hour cooldown for same version -> does not spawn again
+    with mock.patch("echoframe.update.subprocess.Popen") as popen_mock:
+        assert (
+            update.maybe_trigger_auto_update(
+                status,
+                install_kind="uvx",
+                allow_in_tests=True,
+                now_fn=lambda: now + update.AUTO_UPDATE_RETRY_COOLDOWN_SECONDS - 10.0,
+            )
+            is False
+        )
+        popen_mock.assert_not_called()
+
+    # After 6-hour cooldown -> retries
+    with mock.patch("echoframe.update.subprocess.Popen") as popen_mock:
+        assert (
+            update.maybe_trigger_auto_update(
+                status,
+                install_kind="uvx",
+                allow_in_tests=True,
+                now_fn=lambda: now + update.AUTO_UPDATE_RETRY_COOLDOWN_SECONDS + 1.0,
+            )
+            is True
+        )
+        popen_mock.assert_called_once()
+
+    # Newer version bypasses cooldown of previous version immediately
+    newer_status = update.UpdateStatus(
+        current_version="0.1.0",
+        latest_version="0.3.0",
+        update_available=True,
+        install_kind="uvx",
+    )
+    with (
+        mock.patch.object(update.os, "name", "nt"),
+        mock.patch("echoframe.update.subprocess.Popen") as popen_mock,
+    ):
+        assert (
+            update.maybe_trigger_auto_update(
+                newer_status,
+                install_kind="uvx",
+                allow_in_tests=True,
+                now_fn=lambda: now + update.AUTO_UPDATE_RETRY_COOLDOWN_SECONDS + 5.0,
+            )
+            is True
+        )
+        kwargs = popen_mock.call_args.kwargs
+        assert "start_new_session" not in kwargs
+        expected_flags = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        )
+        assert kwargs["creationflags"] == expected_flags
+
+    # Opt-out env prevents spawning even when update_available is True
+    monkeypatch.setenv("DISABLE_AUTOUPDATER", "1")
+    with mock.patch("echoframe.update.subprocess.Popen") as popen_mock:
+        assert (
+            update.maybe_trigger_auto_update(
+                update.UpdateStatus(
+                    current_version="0.1.0",
+                    latest_version="0.4.0",
+                    update_available=True,
+                    install_kind="uvx",
+                ),
+                install_kind="uvx",
+                allow_in_tests=True,
+                now_fn=lambda: now + 50_000.0,
+            )
+            is False
+        )
+        popen_mock.assert_not_called()
+
+
+def test_atomic_lockfile_and_stale_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_disable_envs(monkeypatch)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+
+    now = 1_700_000_000.0
+    cache_path = update.get_update_check_cache_path()
+    update._write_update_cache_file(cache_path, {"latest_version": "0.2.0"})
+
+    lock_path = update.get_auto_update_lock_path()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.write_text('{"pid": 99999}', encoding="utf-8")
+    os.utime(lock_path, (now - 60.0, now - 60.0))
+
+    # Active (fresh) lock blocks both trigger and background apply
+    status = update.UpdateStatus(
+        current_version="0.1.0",
+        latest_version="0.2.0",
+        update_available=True,
+        install_kind="uvx",
+    )
+    with mock.patch("echoframe.update.subprocess.Popen") as popen_mock:
+        assert (
+            update.maybe_trigger_auto_update(
+                status,
+                install_kind="uvx",
+                allow_in_tests=True,
+                now_fn=lambda: now,
+            )
+            is False
+        )
+        popen_mock.assert_not_called()
+
+    with mock.patch("echoframe.update.subprocess.run") as run_mock:
+        locked_res = update.run_background_auto_update(
+            install_kind="uvx",
+            current_version="0.1.0",
+            now_fn=lambda: now,
+        )
+        assert locked_res["skipped"] is True
+        assert locked_res["reason"] == "locked"
+        run_mock.assert_not_called()
+    assert lock_path.exists()
+
+    # Stale lock (>= 15 minutes old) is recovered, upgrade runs, and lock is released
+    stale_ts = now - update.AUTO_UPDATE_LOCK_STALE_SECONDS - 10.0
+    os.utime(lock_path, (stale_ts, stale_ts))
+    ran_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        assert lock_path.exists()
+        ran_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="echoframe 0.2.0\n", stderr="")
+
+    with (
+        mock.patch("echoframe.update.shutil.which", return_value="/usr/bin/uvx"),
+        mock.patch("echoframe.update.subprocess.run", side_effect=fake_run),
+    ):
+        recovered = update.run_background_auto_update(
+            install_kind="uvx",
+            current_version="0.1.0",
+            now_fn=lambda: now,
+        )
+    assert recovered["ok"] is True
+    assert recovered["updated"] is True
+    assert recovered["auto_updated_to"] == "0.2.0"
+    assert not lock_path.exists()
+    assert ran_cmds == [
+        [
+            "/usr/bin/uvx",
+            "--refresh-package",
+            "echoframe",
+            "--from",
+            update.GITHUB_INSTALL_SPEC,
+            "echoframe",
+            "--version",
+        ]
+    ]
+
+
+def test_background_auto_update_commands_and_error_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_disable_envs(monkeypatch)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    assert update.PYPI_PACKAGE_NAME is None
+
+    now = 1_700_000_000.0
+    cache_path = update.get_update_check_cache_path()
+
+    # Verify uvx, uv_tool, pipx, and writable pip never install bare PyPI echoframe
+    writable_venv = tmp_path / "venv"
+    (writable_venv / "lib" / "python3.12" / "site-packages").mkdir(parents=True)
+    writable_py = writable_venv / "bin" / "python"
+    writable_py.parent.mkdir(parents=True)
+    writable_py.write_text("", encoding="utf-8")
+
+    expected = [
+        (
+            "uvx",
+            None,
+            [
+                "/usr/bin/uvx",
+                "--refresh-package",
+                "echoframe",
+                "--from",
+                update.GITHUB_INSTALL_SPEC,
+                "echoframe",
+                "--version",
+            ],
+        ),
+        (
+            "uv_tool",
+            None,
+            ["/usr/bin/uv", "tool", "install", "--upgrade", "--force", update.GITHUB_INSTALL_SPEC],
+        ),
+        (
+            "pipx",
+            None,
+            ["/usr/bin/pipx", "install", "--force", update.GITHUB_INSTALL_SPEC],
+        ),
+        (
+            "pip",
+            str(writable_py),
+            [str(writable_py), "-m", "pip", "install", "--upgrade", "--quiet", update.GITHUB_INSTALL_SPEC],
+        ),
+    ]
+
+    for kind, exe, expected_cmd in expected:
+        update._write_update_cache_file(
+            cache_path,
+            {"latest_version": "0.2.0", "auto_update_error": "previous failure"},
+        )
+        ran_cmds: list[list[str]] = []
+        seen_envs: list[dict[str, str]] = []
+
+        def fake_run(cmd, **kwargs):
+            ran_cmds.append(cmd)
+            seen_envs.append(kwargs.get("env") or {})
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        with (
+            mock.patch("echoframe.update.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+            mock.patch("echoframe.update.subprocess.run", side_effect=fake_run),
+        ):
+            res = update.run_background_auto_update(
+                install_kind=kind,
+                executable=exe,
+                current_version="0.1.0",
+                now_fn=lambda: now,
+            )
+        assert res["ok"] is True
+        assert ran_cmds == [expected_cmd]
+        assert update.GITHUB_INSTALL_SPEC in expected_cmd
+        assert seen_envs[0]["ECHOFRAME_NO_AUTO_UPDATE"] == "1"
+        assert seen_envs[0]["DISABLE_AUTOUPDATER"] == "1"
+
+        saved = json.loads(cache_path.read_text(encoding="utf-8"))
+        assert saved["auto_updated_to"] == "0.2.0"
+        assert "auto_update_error" not in saved
+
+    # Failure records short error, releases lock, and backs off for 6 hours
+    update._write_update_cache_file(cache_path, {"latest_version": "0.3.0"})
+    with (
+        mock.patch("echoframe.update.shutil.which", return_value="/usr/bin/uvx"),
+        mock.patch(
+            "echoframe.update.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 1, stdout="", stderr="TLS handshake failed"),
+        ),
+    ):
+        failed = update.run_background_auto_update(
+            install_kind="uvx",
+            current_version="0.1.0",
+            now_fn=lambda: now,
+        )
+    assert failed["ok"] is False
+    assert "TLS handshake failed" in failed["error"]
+    assert not update.get_auto_update_lock_path().exists()
+    saved = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert saved["auto_update_error"] == "TLS handshake failed"
+    assert saved["auto_update_attempted_version"] == "0.3.0"
+    assert saved["auto_update_attempted_ts"] == now
+
+    with mock.patch("echoframe.update.subprocess.Popen") as popen_mock:
+        assert (
+            update.maybe_trigger_auto_update(
+                update.UpdateStatus(
+                    current_version="0.1.0",
+                    latest_version="0.3.0",
+                    update_available=True,
+                    install_kind="uvx",
+                ),
+                install_kind="uvx",
+                allow_in_tests=True,
+                now_fn=lambda: now + 3600.0,
+            )
+            is False
+        )
+        popen_mock.assert_not_called()
+
+    # Module entrypoint --background-apply delegates to run_background_auto_update
+    with mock.patch("echoframe.update.run_background_auto_update", return_value={"ok": True}) as bg_mock:
+        assert update._main(["--background-apply"]) == 0
+        bg_mock.assert_called_once()
+    with mock.patch("echoframe.update.run_background_auto_update", return_value={"ok": False}):
+        assert update._main(["--background-apply"]) == 1
+
+
+def test_cli_auto_update_notice_and_status_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_disable_envs(monkeypatch)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+
+    now = 1_700_000_000.0
+    cache_path = update.get_update_check_cache_path()
+    update._write_update_cache_file(
+        cache_path,
+        {
+            "checked_ts": now,
+            "checked_at": "2026-12-01T00:00:00Z",
+            "latest_version": "9.9.9",
+            "auto_updated_to": "9.9.9",
+            "failed_ts": 0.0,
+        },
+    )
+
+    status = update.get_update_status(
+        cached_only=True,
+        allow_in_tests=True,
+        now_fn=lambda: now + 10.0,
+        current_version="0.1.0",
+        install_kind="uvx",
+    )
+    status_dict = status.to_dict()
+    assert status_dict["auto_update_enabled"] is True
+    assert status_dict["auto_updated_to"] == "9.9.9"
+
+    # Once running the updated version, auto_updated_to clears automatically
+    same_ver_status = update.get_update_status(
+        cached_only=True,
+        allow_in_tests=True,
+        now_fn=lambda: now + 10.0,
+        current_version="9.9.9",
+        install_kind="uvx",
+    )
+    assert same_ver_status.auto_updated_to is None
+
+    report = {
+        "dns_server": "system",
+        "ok": True,
+        "probes": [
+            {
+                "host": "prod.na.jet.amazon",
+                "role": "juno_ad",
+                "status": "blocked",
+                "answers": ["0.0.0.0"],
+                "ok": True,
+            }
+        ],
+    }
+
+    # TTY run prints background-updated notice when auto_updated_to > current_version
+    tty_out = io.StringIO()
+    tty_err = _FakeTTY()
+    with (
+        mock.patch("echoframe.configure_alexa_ad_free.verify_dns_sinkhole", return_value=report),
+        mock.patch("echoframe.update.time.time", return_value=now + 10.0),
+        mock.patch.object(sys, "stdout", tty_out),
+        mock.patch.object(sys, "stderr", tty_err),
+    ):
+        assert cli.main(["ad-check"]) == 0
+    assert (
+        "Updated echoframe to v9.9.9 in the background (active on next run)."
+        in tty_err.getvalue()
+    )
+
+    # --json and non-TTY suppress the background-updated notice
+    json_out = io.StringIO()
+    json_err = _FakeTTY()
+    with (
+        mock.patch("echoframe.configure_alexa_ad_free.verify_dns_sinkhole", return_value=report),
+        mock.patch("echoframe.update.time.time", return_value=now + 10.0),
+        mock.patch.object(sys, "stdout", json_out),
+        mock.patch.object(sys, "stderr", json_err),
+    ):
+        assert cli.main(["ad-check", "--json"]) == 0
+    assert json.loads(json_out.getvalue())["ok"] is True
+    assert json_err.getvalue() == ""
+
+    non_tty_out = io.StringIO()
+    non_tty_err = io.StringIO()
+    with (
+        mock.patch("echoframe.configure_alexa_ad_free.verify_dns_sinkhole", return_value=report),
+        mock.patch("echoframe.update.time.time", return_value=now + 10.0),
+        mock.patch.object(sys, "stdout", non_tty_out),
+        mock.patch.object(sys, "stderr", non_tty_err),
+    ):
+        assert cli.main(["ad-check"]) == 0
+    assert non_tty_err.getvalue() == ""
+
+    # Cached update_available triggers maybe_trigger_auto_update in CLI flow
+    update._write_update_cache_file(
+        cache_path,
+        {
+            "checked_ts": now,
+            "checked_at": "2026-12-01T00:00:00Z",
+            "latest_version": "9.9.9",
+            "failed_ts": 0.0,
+        },
+    )
+    trigger_out = io.StringIO()
+    trigger_err = _FakeTTY()
+    with (
+        mock.patch("echoframe.configure_alexa_ad_free.verify_dns_sinkhole", return_value=report),
+        mock.patch("echoframe.update.time.time", return_value=now + 10.0),
+        mock.patch("echoframe.update.maybe_trigger_auto_update", return_value=True) as trigger_mock,
+        mock.patch.object(sys, "stdout", trigger_out),
+        mock.patch.object(sys, "stderr", trigger_err),
+    ):
+        assert cli.main(["ad-check"]) == 0
+    assert trigger_mock.call_count >= 1

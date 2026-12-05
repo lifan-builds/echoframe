@@ -147,6 +147,13 @@ uv run python -m echoframe.deploy_webos_tv --tv-ip <TV_IP>
 | `echoframe/instant_share.py` + `whisperlink_info.py` | Account-free Echo Show Gen 1 Silk Instant Share J-PAKE launcher (`NIST-3072`) & read-only WhisperLink discovery |
 | `swift/USBCameraBridge.swift` | Read-only macOS `ImageCaptureCore` iPhone USB catalog, `640px` thumbnail, and `2048px` master downloader |
 
+## Updates
+
+`echoframe` checks for newer releases in the background and automatically updates `uvx`, `uv tool`, `pipx`, and writable `pip` installs with zero startup latency (developer `git` checkouts, Homebrew, and read-only system installs are never auto-updated; run `echoframe update` or `echoframe update --check` anytime).
+
+- Disable background auto-updates: `DISABLE_AUTOUPDATER=1` or `ECHOFRAME_NO_AUTO_UPDATE=1`
+- Disable update checks completely: `ECHOFRAME_NO_UPDATE_CHECK=1` (also disabled automatically in `CI`)
+
 ## Verification
 
 ```bash
