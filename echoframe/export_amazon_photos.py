@@ -331,7 +331,6 @@ def export_amazon_photos_bundle(
             "bytes": len(out_bytes),
         }
 
-    # Prune stale/hidden files from export_dir
     removed: List[str] = []
     for existing in sorted(export_dir.glob("*.jpg")):
         if existing.name not in expected_filenames:

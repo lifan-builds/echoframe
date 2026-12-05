@@ -408,7 +408,6 @@ def export_tv_bundle(
             continue
         tasks.append((s, src_file, dst_file, sig))
 
-    # Remove stale slide files
     for existing in slides_out_dir.glob("*.jpg"):
         if existing.name not in expected_filenames:
             existing.unlink()
@@ -492,7 +491,6 @@ def export_tv_bundle(
     }
     (stage_dir / "manifest.json").write_text(json.dumps(tv_manifest, ensure_ascii=False), encoding="utf-8")
 
-    # Stage QML files with embedded offline fallback
     shutil.copyfile(WEBOS_SRC_DIR / "qml" / "MainView.qml", qml_out_dir / "MainView.qml")
     shutil.copyfile(WEBOS_SRC_DIR / "qml" / "PhotoPlayer.qml", qml_out_dir / "PhotoPlayer.qml")
     ss_tpl = (WEBOS_SRC_DIR / "qml" / "ScreenSaver.qml").read_text(encoding="utf-8")
@@ -504,7 +502,6 @@ def export_tv_bundle(
         encoding="utf-8",
     )
 
-    # Stage tv_server.js, init script, web UI, fonts, and IPK
     shutil.copyfile(WEBOS_SRC_DIR / "tv_server.js", stage_dir / "tv_server.js")
     (stage_dir / "init_echoframe.sh").write_text(generate_init_script(), encoding="utf-8")
 
@@ -568,7 +565,6 @@ def deploy_to_tv(tv_ip: str, stage_dir: Path, install_ipk: bool = True, restart_
         shutil.rmtree(http_dir)
     http_dir.mkdir(parents=True)
 
-    # 1. Core bundle (manifest, qml, web, fonts, tv_server.js, init_echoframe.sh)
     core_tar = http_dir / "echoframe_core.tar.gz"
     with tarfile.open(core_tar, "w:gz") as tf:
         for rel in ("manifest.json", "tv_server.js", "init_echoframe.sh", "qml", "web", "fonts"):

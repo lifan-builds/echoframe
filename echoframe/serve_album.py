@@ -159,7 +159,6 @@ class AlbumServer(ThreadingHTTPServer):
         self.clients: dict[str, dict] = {}
         self.lock = threading.Lock()
 
-        # Live remote-controlled display state
         self.revision = 1
         self.command_seq = 0
         self.last_command: dict = {"seq": 0, "action": "none", "slide_id": None}
@@ -171,7 +170,6 @@ class AlbumServer(ThreadingHTTPServer):
         self.show_captions = True
         self.show_clock = True
 
-        # Cached curated manifest & semantic embeddings
         self._manifest_mtime: float = -1.0
         self._manifest: dict | None = None
         self._embed_ids: list[str] = []

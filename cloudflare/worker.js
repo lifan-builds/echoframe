@@ -577,7 +577,6 @@ export default {
     const url = new URL(request.url);
     const pathname = url.pathname;
 
-    // 1. Always disallow search engine crawlers without leaking anything
     if (pathname === '/robots.txt') {
       return new Response('User-agent: *\nDisallow: /\n', {
         status: 200,
@@ -585,7 +584,6 @@ export default {
       });
     }
 
-    // 2. Fail closed if FRAME_ACCESS_KEY secret has not been configured
     const accessKey = String(env.FRAME_ACCESS_KEY || '').trim();
     if (accessKey.length < 24) {
       return jsonResponse(
@@ -596,7 +594,6 @@ export default {
 
     const expectedSession = await computeSessionToken(accessKey);
 
-    // 3. Handle POST /__auth form login
     if (pathname === '/__auth' && request.method === 'POST') {
       let submittedKey = '';
       let nextPath = '/';
@@ -624,7 +621,6 @@ export default {
       });
     }
 
-    // 4. Handle one-time `?key=<FRAME_ACCESS_KEY>` bootstrap -> set cookie & clean redirect
     const queryKey = url.searchParams.get('key');
     if (queryKey !== null) {
       if (timingSafeEqualStr(queryKey, accessKey)) {
@@ -644,7 +640,6 @@ export default {
       });
     }
 
-    // 5. Verify session cookie or Bearer / X-Frame-Key header
     const cookies = parseCookies(request.headers.get('Cookie') || '');
     const cookieVal = cookies[cookieNameForUrl(url)] || cookies.frame_auth || '';
     const authHeader = request.headers.get('Authorization') || '';
@@ -669,7 +664,6 @@ export default {
       return jsonResponse({ error: 'Unauthorized' }, 401);
     }
 
-    // 6. Authenticated GET routes
     if (request.method === 'GET') {
       if (pathname === '/api/ping') {
         recordHeartbeat(request, url);
@@ -777,7 +771,6 @@ export default {
         });
       }
 
-      // Static web UI assets via Workers Static Assets binding (`env.ASSETS`)
       if (env.ASSETS) {
         const mappedPath = STATIC_ROUTE_MAP[pathname] || pathname;
         const assetUrl = new URL(mappedPath, url.origin);
@@ -801,7 +794,6 @@ export default {
       return jsonResponse({ error: 'Not found' }, 404);
     }
 
-    // 7. Authenticated POST control routes (`/api/control`, `/api/hide`)
     if (request.method === 'POST') {
       let body = {};
       try {

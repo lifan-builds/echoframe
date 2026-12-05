@@ -296,7 +296,6 @@ def test_run_update_check_only_and_install_kinds(
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     cache_path = update.get_update_check_cache_path()
 
-    # check_only=True
     check_res = update.run_update(
         check_only=True,
         install_kind="pip",
@@ -361,7 +360,6 @@ def test_run_update_check_only_and_install_kinds(
         ["/py/python", "-m", "pip", "install", "-e", str(repo.resolve())],
     ]
 
-    # uv_tool upgrade
     ran_cmds.clear()
     with (
         mock.patch(
@@ -374,7 +372,6 @@ def test_run_update_check_only_and_install_kinds(
     assert uv_tool_res["ok"] is True
     assert ran_cmds == [["/usr/bin/uv", "tool", "install", "--upgrade", "--force", update.GITHUB_INSTALL_SPEC]]
 
-    # pipx upgrade
     ran_cmds.clear()
     with (
         mock.patch(
@@ -387,7 +384,6 @@ def test_run_update_check_only_and_install_kinds(
     assert pipx_res["ok"] is True
     assert ran_cmds == [["/usr/bin/pipx", "install", "--force", update.GITHUB_INSTALL_SPEC]]
 
-    # pip upgrade
     ran_cmds.clear()
     with mock.patch("echoframe.update.subprocess.run", side_effect=fake_run):
         pip_res = update.run_update(install_kind="pip", executable="/py/python")

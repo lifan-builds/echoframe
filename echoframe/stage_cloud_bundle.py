@@ -156,24 +156,20 @@ def stage_cloud_bundle(
             "content_type": mime_for_r2_key(r2_key),
         }
 
-    # 1. Stage manifest.json
     manifest_raw = manifest_path.read_bytes()
     manifest = json.loads(manifest_raw.decode("utf-8"))
     register_bytes("manifest.json", manifest_raw)
 
-    # 2. Stage float16 semantic embeddings if present
     npz_path = album_dir / "album_embeddings.npz"
     if npz_path.is_file():
         emb_meta, emb_bin = pack_embeddings_float16(npz_path)
         register_bytes("embeddings_meta.json", json.dumps(emb_meta, separators=(",", ":")).encode("utf-8"))
         register_bytes("embeddings.f16.bin", emb_bin)
 
-    # 3. Stage hidden.json if present
     hidden_path = album_dir / "hidden.json"
     if hidden_path.is_file():
         register_bytes("state/hidden.json", hidden_path.read_bytes())
 
-    # 4. Stage all referenced photos and diptychs
     seen_media: Set[str] = set()
     for p in manifest.get("photos") or []:
         rel = str(p.get("rel_path") or p.get("src", "").lstrip("/")).strip()
