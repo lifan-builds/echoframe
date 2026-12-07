@@ -9,7 +9,7 @@ description = "AI-curated, ad-free ambient photo album for Echo Show built from 
 readme = "README.md"
 requires-python = ">=3.10"
 license = "AGPL-3.0-only"
-license-files = ["LICENSE", "ATTRIBUTION.md"]
+license-files = ["LICENSE", "ATTRIBUTION.md", "TRADEMARKS.md", "NOTICE"]
 authors = [{ name = "lifan-builds" }]
 dependencies = ["numpy", "pillow"]
 

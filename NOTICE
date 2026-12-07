@@ -1,0 +1,22 @@
+EchoFrame
+Copyright (C) 2026 lifan-builds and contributors
+https://github.com/lifan-builds/echoframe
+
+This repository is licensed under the GNU Affero General Public License,
+Version 3 only (SPDX-License-Identifier: AGPL-3.0-only), with Section 7
+attribution and non-endorsement terms specified in ATTRIBUTION.md.
+
+REQUIRED ATTRIBUTION NOTICE (AGPL-3.0 Section 7(b)):
+"Based on EchoFrame by lifan-builds (https://github.com/lifan-builds/echoframe)"
+
+NETWORK COPYLEFT NOTICE (AGPL-3.0 Section 13):
+If you modify or host this software to allow users to interact with it
+remotely over a computer network (including via a hosted web frame,
+Cloudflare Worker, LAN/remote server, or SaaS service), you must prominently
+offer all users the Complete Corresponding Source under AGPL-3.0-only and
+retain all legal and attribution notices.
+
+TRADEMARKS (AGPL-3.0 Section 7(e)):
+"EchoFrame", "echoframe", and "lifan-builds" are trademarks of lifan-builds
+(see TRADEMARKS.md). No license in this repository grants trademark rights
+except as needed to reproduce the required attribution notice above.

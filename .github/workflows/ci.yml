@@ -18,6 +18,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check legal files and SPDX headers
+        run: python3 scripts/check_legal.py
+
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
         with:

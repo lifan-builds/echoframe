@@ -168,8 +168,10 @@ node --check webos/tv_server.js
 
 ## License
 
-Open source under [AGPL-3.0-only](https://github.com/lifan-builds/echoframe/blob/main/LICENSE), with the Section 7 attribution terms in [ATTRIBUTION.md](https://github.com/lifan-builds/echoframe/blob/main/ATTRIBUTION.md). Copies and modified versions must keep this credit in their README and `--version` or About output, mark their changes, and may not use the EchoFrame name:
+Open source under [AGPL-3.0-only](https://github.com/lifan-builds/echoframe/blob/main/LICENSE), with Section 7 attribution terms in [ATTRIBUTION.md](https://github.com/lifan-builds/echoframe/blob/main/ATTRIBUTION.md) and legal notices in [NOTICE](https://github.com/lifan-builds/echoframe/blob/main/NOTICE). Copies and modified versions must keep this credit in their README and `--version` or About output and mark their changes:
 
 > Based on EchoFrame by lifan-builds (https://github.com/lifan-builds/echoframe)
+
+Under AGPL-3.0 Section 13, anyone modifying or hosting EchoFrame for remote network interaction (such as a hosted web frame or Cloudflare Worker) must prominently offer all users the Complete Corresponding Source under `AGPL-3.0-only`. **EchoFrame**, `echoframe`, and **lifan-builds** are trademarks of lifan-builds; no trademark rights are granted (see [TRADEMARKS.md](https://github.com/lifan-builds/echoframe/blob/main/TRADEMARKS.md)).
 
 Copyright © 2026 [lifan-builds](https://github.com/lifan-builds). Pull requests are welcome under [CONTRIBUTING.md](https://github.com/lifan-builds/echoframe/blob/main/CONTRIBUTING.md) with a one-time [CLA](https://github.com/lifan-builds/echoframe/blob/main/CLA.md). For licensing outside AGPL, open an issue.
