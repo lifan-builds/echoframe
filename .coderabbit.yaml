@@ -1,0 +1,72 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "en-US"
+enable_free_tier: true
+
+tone_instructions: >
+  Be concise and direct. Focus on real logic bugs, photo-curation/EXIF edge
+  cases, auth/crypto and Worker security, long-running kiosk memory leaks, and
+  unwired shims — skip style bikeshedding already handled by ruff.
+
+reviews:
+  profile: "assertive"
+  request_changes_workflow: false
+  high_level_summary: true
+  collapse_walkthrough: true
+  poem: false
+  in_progress_fortune: false
+  review_status: true
+  enable_prompt_for_ai_agents: true
+
+  slop_detection:
+    enabled: true
+
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - "main"
+
+  path_filters:
+    - "!uv.lock"
+    - "!web/silence.wav"
+    - "!web/fonts/**"
+
+  path_instructions:
+    - path: "echoframe/**"
+      instructions: |
+        Audit photo curation, EXIF orientation/metadata handling, sync/crypto
+        integrity, and auto-update safety; reject defensive shims or silent
+        exception swallowing.
+
+    - path: "web/**"
+      instructions: |
+        Audit service-worker caching (`sw.js`), kiosk/remote sync state,
+        memory leaks across long-running ambient slideshows, and DOM XSS
+        hygiene.
+
+    - path: "cloudflare/**"
+      instructions: |
+        Audit Cloudflare Worker auth/token validation, cache headers, and
+        storage access boundaries.
+
+  tools:
+    ruff:
+      enabled: true
+    gitleaks:
+      enabled: true
+    actionlint:
+      enabled: true
+
+knowledge_base:
+  opt_out: false
+  web_search:
+    enabled: true
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "AGENTS.md"
+  learnings:
+    scope: "local"
+
+chat:
+  auto_reply: true
