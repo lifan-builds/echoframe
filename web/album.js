@@ -31,7 +31,9 @@
       if (window.localStorage && stateObj && stateObj.slides && stateObj.slides.length) {
         window.localStorage.setItem(OFFLINE_STATE_KEY, JSON.stringify(stateObj));
       }
-    } catch (e) {}
+    } catch (e) {
+      if (window.console && console.warn) { console.warn('[echoframe] Failed saving offline state:', e); }
+    }
   }
 
   function loadOfflineState() {
@@ -64,7 +66,9 @@
           }
         });
       }
-    } catch (e) {}
+    } catch (e) {
+      if (window.console && console.warn) { console.warn('[echoframe] Failed warming service worker cache:', e); }
+    }
   }
 
   function registerOfflineWorker() {
@@ -74,7 +78,9 @@
           if (started) { warmServiceWorkerCache(); }
         })['catch'](function () {});
       }
-    } catch (e) {}
+    } catch (e) {
+      if (window.console && console.warn) { console.warn('[echoframe] Failed registering service worker:', e); }
+    }
   }
 
   function requestJson(method, path, bodyObj, callback) {

@@ -604,7 +604,9 @@ export default {
         if (candidateNext.startsWith('/') && !candidateNext.startsWith('//')) {
           nextPath = candidateNext;
         }
-      } catch {}
+      } catch (err) {
+        console.warn('[echoframe] Failed parsing /__auth form data:', err?.message || err);
+      }
 
       if (timingSafeEqualStr(submittedKey, accessKey)) {
         return new Response(null, {

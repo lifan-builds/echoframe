@@ -73,7 +73,9 @@ function createEchoFrameApp(baseDir) {
           if (!Array.isArray(st.search_slide_ids)) st.search_slide_ids = [];
         }
       }
-    } catch (e) {}
+    } catch (e) {
+      console.warn('[echoframe] Failed loading state, using defaults:', e && e.message ? e.message : e);
+    }
     return st;
   }
 
@@ -382,8 +384,13 @@ function createEchoFrameApp(baseDir) {
         return;
       }
       var stream = fs.createReadStream(fullPath);
-      stream.on('error', function () {
-        try { res.end(); } catch (e) {}
+      stream.on('error', function (err) {
+        console.warn('[echoframe] Asset stream error:', err && err.message ? err.message : err);
+        try {
+          res.end();
+        } catch (e) {
+          console.warn('[echoframe] Failed ending error response:', e && e.message ? e.message : e);
+        }
       });
       stream.pipe(res);
     });
@@ -636,7 +643,11 @@ function startServer(opts) {
   var app = createEchoFrameApp(opts.baseDir || BASE_DIR);
   var server = http.createServer(app.handleRequest);
   server.on('clientError', function (err, socket) {
-    try { socket.destroy(); } catch (e) {}
+    try {
+      socket.destroy();
+    } catch (e) {
+      console.warn('[echoframe] Failed destroying client socket:', e && e.message ? e.message : e);
+    }
   });
   server.on('error', function (err) {
     if (err && err.code === 'EADDRINUSE') {

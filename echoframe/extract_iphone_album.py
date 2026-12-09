@@ -904,7 +904,7 @@ def is_usb_bridge_alive(usb_daemon_dir: Path) -> bool:
         )
         if proc.returncode != 0 or not proc.stdout.strip():
             return False
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return False
 
     state_file = usb_daemon_dir / "state.json"
@@ -912,9 +912,9 @@ def is_usb_bridge_alive(usb_daemon_dir: Path) -> bool:
         return False
     try:
         state = json.loads(state_file.read_text(encoding="utf-8"))
-        return state.get("status") == "ready"
-    except Exception:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
+    return isinstance(state, dict) and state.get("status") == "ready"
 
 
 def request_usb_originals_ipc(

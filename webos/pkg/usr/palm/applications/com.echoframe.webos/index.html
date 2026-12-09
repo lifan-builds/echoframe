@@ -434,14 +434,18 @@
                   timestamp: data.timestamp
                 }));
               }
-            } catch (e) {}
+            } catch (e) {
+              if (window.console && console.warn) { console.warn('[echoframe] Invalid screensaver callback payload:', e); }
+            }
           };
           ssBridge.call('luna://com.webos.service.tvpower/power/registerScreenSaverRequest', JSON.stringify({
             subscribe: true,
             clientName: 'com.echoframe.webos'
           }));
         }
-      } catch (e) {}
+      } catch (e) {
+        if (window.console && console.warn) { console.warn('[echoframe] Screensaver suppression unavailable:', e); }
+      }
 
       pollState(true);
       setInterval(function () { pollState(false); }, 5000);

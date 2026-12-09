@@ -38,7 +38,7 @@ def read_json_dict(path: Path) -> Dict[str, Any]:
     try:
         parsed = json.loads(path.read_text(encoding="utf-8"))
         return parsed if isinstance(parsed, dict) else {}
-    except Exception:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return {}
 
 

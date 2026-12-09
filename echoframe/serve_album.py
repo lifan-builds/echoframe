@@ -456,7 +456,7 @@ class AlbumServer(ThreadingHTTPServer):
                         self._query_vec_cache.clear()
                     self._query_vec_cache[key] = unit
                 return unit
-        except Exception:
+        except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError, TypeError):
             return None
 
     def semantic_search(self, query: str, top_k: int = 36) -> dict:
@@ -584,7 +584,7 @@ class Handler(BaseHTTPRequestHandler):
             raw = self.rfile.read(length)
             data = json.loads(raw.decode("utf-8"))
             return data if isinstance(data, dict) else None
-        except Exception:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None
 
     def _record_heartbeat(self, query_params: dict[str, list[str]]) -> None:
