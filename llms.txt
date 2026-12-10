@@ -1,0 +1,12 @@
+# EchoFrame
+
+> Turn an Amazon Echo Show (Vega OS or Fire OS) into an ad-free, zero-crop AI-curated iPhone ambient photo frame with 1600×960 portrait diptychs and DNS ad sinkholing.
+
+## Links
+- GitHub: https://github.com/lifan-builds/echoframe
+- Showcase: https://clifan.com/echoframe/
+
+## Key Capabilities
+- Pairs portrait iPhone photos into zero-crop 1600×960 diptychs tailored for Echo Show displays.
+- Supports both Amazon Vega OS (including Hermes/React Native webview findings) and legacy Fire OS devices.
+- Uses local-first photo curation and DNS sinkholing to eliminate sponsored home-screen cards.
