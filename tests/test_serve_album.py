@@ -96,6 +96,57 @@ class AlbumServerTests(unittest.TestCase):
                     with self.opener.open(link) as destination:
                         self.assertEqual(destination.read(), (WEB / (target + ".html")).read_bytes())
 
+    def test_gallery_hide_removes_only_the_selected_search_result(self):
+        script = """
+            const assert = require('node:assert/strict');
+            const { setImmediate: nextTurn } = require('node:timers/promises');
+            const nodes = {};
+            const element = () => ({
+                children: [], clears: 0, classList: { remove() {} }, focus() {},
+                set innerHTML(value) { this.children = []; this.clears++; },
+                append(...children) { this.children.push(...children); },
+                appendChild(child) { this.children.push(child); },
+            });
+            global.document = {
+                getElementById: id => nodes[id] ??= element(),
+                querySelectorAll: () => [], createElement: element, addEventListener() {},
+            };
+            global.setTimeout = () => {};
+            const slides = [{ id: 'first', label: 'First' }, { id: 'second', label: 'Second' }];
+            const response = data => ({ ok: true, json: () => data });
+            const requests = [];
+            global.fetch = async (path, options) => {
+                if (path === '/api/album') return response({ slides });
+                if (path.startsWith('/api/search?')) return response({ results: slides });
+                assert.equal(path, '/api/hide');
+                assert.equal(options.method, 'POST');
+                requests.push(JSON.parse(options.body));
+                return response({});
+            };
+            require(process.argv[1]);
+            setImmediate(async () => {
+                document.getElementById('search-input').value = 'coast';
+                nodes['search-form'].onsubmit({ preventDefault() {} });
+                await nextTurn();
+                const wall = nodes['photo-wall'];
+                wall.children[0].onclick();
+                const clearsBeforeHide = wall.clears;
+                const hiding = nodes['lb-hide'].onclick();
+                nodes['lb-close'].onclick();
+                wall.children[1].onclick();
+                await hiding;
+                assert.deepEqual(requests, [{ id: 'first', hidden: true }]);
+                assert.equal(nodes.toast.textContent, 'Hidden from ambient frame.');
+                assert.equal(nodes.lightbox.hidden, true);
+                assert.match(nodes['view-count'].textContent, /^1 .*“coast”$/);
+                assert.equal(wall.clears, clearsBeforeHide + 1);
+                assert.equal(wall.children.length, 1);
+                wall.children[0].onclick();
+                assert.equal(nodes['lb-title'].textContent, 'Second');
+            });
+        """
+        subprocess.run(["node", "-e", script, str(WEB / "gallery.js")], check=True)
+
     def test_remote_keeps_current_slide_after_rejected_hide(self):
         script = """
             const assert = require('node:assert/strict');

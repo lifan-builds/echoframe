@@ -339,16 +339,15 @@
 
   el('lb-hide').onclick = async () => {
     if (!inspectedSlide) return;
-    const newHidden = !inspectedSlide.hidden;
+    const { id, hidden } = inspectedSlide;
     try {
-      await apiPost('/api/hide', { id: inspectedSlide.id, hidden: newHidden });
+      await apiPost('/api/hide', { id, hidden: !hidden });
+      if (searchResults !== null) {
+        searchResults = searchResults.filter((s) => s.id !== id);
+      }
       closeLightbox();
       await reloadAlbum();
-      if (searchResults !== null) {
-        searchResults = searchResults.filter((s) => s.id !== inspectedSlide.id);
-        renderWall();
-      }
-      showToast(newHidden ? 'Hidden from ambient frame.' : 'Restored to ambient frame.');
+      showToast(hidden ? 'Restored to ambient frame.' : 'Hidden from ambient frame.');
     } catch (err) {
       showToast('Could not update hidden list.');
     }

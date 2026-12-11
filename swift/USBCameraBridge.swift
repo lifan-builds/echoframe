@@ -13,7 +13,7 @@ import ImageCaptureCore
 import ImageIO
 import UniformTypeIdentifiers
 
-final class USBCameraDaemon: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
+final class USBCameraDaemon: NSObject, ICDeviceBrowserDelegate {
     let baseDir: URL
     let thumbsDir: URL
     let requestsDir: URL
@@ -22,20 +22,8 @@ final class USBCameraDaemon: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDe
     let catalogFile: URL
 
     let browser = ICDeviceBrowser()
-    var camera: ICCameraDevice?
-    var fileMap: [String: ICCameraFile] = [:]
-    var orderedFiles: [(String, ICCameraFile)] = []
-
-    var status: String = "searching_usb"
-    var lastError: String = ""
-    var catalogComplete = false
-    var thumbsDone = 0
-    var thumbsFailed = 0
-    var thumbsRunning = false
-    var thumbQueue: [(String, ICCameraFile)] = []
-    var thumbNextIdx = 0
-    var thumbActive = 0
-    var processingRequest = false
+    private var session: CameraSession?
+    private(set) var sessionGeneration = 0
     let isoFmt: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -70,6 +58,100 @@ final class USBCameraDaemon: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDe
         }
     }
 
+    func writeState() {
+        let camera = session?.camera
+        let dict: [String: Any] = [
+            "updated_at": isoFmt.string(from: Date()),
+            "status": session?.status ?? (sessionGeneration == 0 ? "searching_usb" : "disconnected"),
+            "device_name": camera?.name ?? "",
+            "icloud_photos": camera?.iCloudPhotosEnabled ?? false,
+            "access_restricted": camera?.isAccessRestrictedAppleDevice ?? true,
+            "catalog_pct": camera?.contentCatalogPercentCompleted ?? 0,
+            "media_count": session?.fileMap?.count ?? camera?.mediaFiles?.count ?? 0,
+            "catalog_complete": session?.fileMap != nil,
+            "thumbs_done": session?.thumbsDone ?? 0,
+            "thumbs_failed": session?.thumbsFailed ?? 0,
+            "last_error": session?.lastError ?? ""
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) {
+            let tmp = baseDir.appendingPathComponent("state.json.tmp")
+            try? data.write(to: tmp, options: .atomic)
+            try? FileManager.default.removeItem(at: stateFile)
+            try? FileManager.default.moveItem(at: tmp, to: stateFile)
+        }
+    }
+
+    func tick() {
+        session?.tick()
+        writeState()
+    }
+
+    func deviceBrowser(_ browser: ICDeviceBrowser, didAdd device: ICDevice, moreComing: Bool) {
+        guard let camera = device as? ICCameraDevice, camera !== session?.camera else { return }
+        let previous = session
+        sessionGeneration += 1
+        let next = CameraSession(camera: camera, generation: sessionGeneration, daemon: self)
+        session = next
+        previous?.end()
+        guard next.generation == sessionGeneration else { return }
+        camera.delegate = next
+        writeState()
+        camera.requestOpenSession()
+    }
+
+    func deviceBrowser(_ browser: ICDeviceBrowser, didRemove device: ICDevice, moreGoing: Bool) {
+        guard let session, device === session.camera else { return }
+        disconnect(session)
+    }
+
+    func disconnect(_ ended: CameraSession) {
+        sessionGeneration += 1
+        session = nil
+        ended.end()
+        writeState()
+    }
+}
+
+final class CameraSession: NSObject, ICCameraDeviceDelegate {
+    let camera: ICCameraDevice
+    let generation: Int
+    unowned let daemon: USBCameraDaemon
+    var status: String
+    var lastError = ""
+    var fileMap: [String: ICCameraFile]?
+    var thumbsDone = 0
+    var thumbsFailed = 0
+    var thumbQueue: [(String, ICCameraFile)] = []
+    var thumbNextIdx = 0
+    var thumbActive = 0
+    var cancelDownload: (() -> Void)?
+
+    init(camera: ICCameraDevice, generation: Int, daemon: USBCameraDaemon) {
+        self.camera = camera
+        self.generation = generation
+        self.daemon = daemon
+        status = camera.isAccessRestrictedAppleDevice ? "waiting_for_unlock" : "opening_session"
+    }
+
+    func end() {
+        camera.delegate = nil
+        if camera.hasOpenSession { camera.requestCloseSession() }
+        cancelDownload?()
+    }
+
+    func accepts(_ device: ICDevice) -> Bool {
+        device === camera && generation == daemon.sessionGeneration
+    }
+
+    func tick() {
+        if !camera.hasOpenSession && !camera.isAccessRestrictedAppleDevice && status == "waiting_for_unlock" {
+            status = "opening_session"
+            camera.requestOpenSession()
+        } else if let fileMap, cancelDownload == nil {
+            pollDownloadRequests(files: fileMap)
+        }
+    }
+
     func sanitize(_ s: String) -> String {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
         return String(s.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" })
@@ -81,88 +163,39 @@ final class USBCameraDaemon: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDe
         return "\(folder)__\(name)"
     }
 
-    func writeState() {
-        let dict: [String: Any] = [
-            "updated_at": isoFmt.string(from: Date()),
-            "status": status,
-            "device_name": camera?.name ?? "",
-            "icloud_photos": camera?.iCloudPhotosEnabled ?? false,
-            "access_restricted": camera?.isAccessRestrictedAppleDevice ?? true,
-            "catalog_pct": camera?.contentCatalogPercentCompleted ?? 0,
-            "media_count": orderedFiles.count > 0 ? orderedFiles.count : (camera?.mediaFiles?.count ?? 0),
-            "catalog_complete": catalogComplete,
-            "thumbs_done": thumbsDone,
-            "thumbs_failed": thumbsFailed,
-            "last_error": lastError
-        ]
-        if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) {
-            let tmp = baseDir.appendingPathComponent("state.json.tmp")
-            try? data.write(to: tmp, options: .atomic)
-            try? FileManager.default.removeItem(at: stateFile)
-            try? FileManager.default.moveItem(at: tmp, to: stateFile)
-        }
-    }
-
-    func tick() {
-        if let cam = camera, !cam.hasOpenSession && !cam.isAccessRestrictedAppleDevice && status == "waiting_for_unlock" {
-            status = "opening_session"
-            cam.requestOpenSession()
-        }
-        writeState()
-        if catalogComplete && !processingRequest {
-            pollDownloadRequests()
-        }
-    }
-
-    func deviceBrowser(_ browser: ICDeviceBrowser, didAdd device: ICDevice, moreComing: Bool) {
-        guard let cam = device as? ICCameraDevice else { return }
-        self.camera = cam
-        cam.delegate = self
-        status = cam.isAccessRestrictedAppleDevice ? "waiting_for_unlock" : "opening_session"
-        writeState()
-        cam.requestOpenSession()
-    }
-
-    func deviceBrowser(_ browser: ICDeviceBrowser, didRemove device: ICDevice, moreGoing: Bool) {
-        if device == camera {
-            status = "disconnected"
-            catalogComplete = false
-            camera = nil
-            writeState()
-        }
-    }
-
     func device(_ device: ICDevice, didOpenSessionWithError error: (any Error)?) {
+        guard accepts(device) else { return }
         if let err = error as NSError? {
             lastError = err.localizedDescription
-            status = (err.code == -9943 || (camera?.isAccessRestrictedAppleDevice ?? false)) ? "waiting_for_unlock" : "session_error"
-            writeState()
+            status = (err.code == -9943 || camera.isAccessRestrictedAppleDevice) ? "waiting_for_unlock" : "session_error"
+            daemon.writeState()
             return
         }
         lastError = ""
         status = "cataloging"
-        writeState()
+        daemon.writeState()
     }
 
     func cameraDeviceDidRemoveAccessRestriction(_ device: ICDevice) {
+        guard accepts(device) else { return }
         lastError = ""
         status = "opening_session"
-        writeState()
-        camera?.requestOpenSession()
+        daemon.writeState()
+        camera.requestOpenSession()
     }
 
     func cameraDeviceDidEnableAccessRestriction(_ device: ICDevice) {
-        if !catalogComplete {
-            status = "waiting_for_unlock"
-            writeState()
-        }
+        guard accepts(device), fileMap == nil else { return }
+        status = "waiting_for_unlock"
+        daemon.writeState()
     }
 
     func deviceDidBecomeReady(withCompleteContentCatalog device: ICCameraDevice) {
+        guard accepts(device) else { return }
         let rawFiles = (device.mediaFiles ?? []).compactMap { $0 as? ICCameraFile }
         var seen: [String: Int] = [:]
-        fileMap.removeAll(keepingCapacity: true)
-        orderedFiles.removeAll(keepingCapacity: true)
+        var files: [String: ICCameraFile] = [:]
+        var orderedFiles: [(String, ICCameraFile)] = []
 
         var lines: [String] = []
         lines.reserveCapacity(rawFiles.count)
@@ -175,7 +208,7 @@ final class USBCameraDaemon: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDe
             } else {
                 seen[uid] = 1
             }
-            fileMap[uid] = f
+            files[uid] = f
             orderedFiles.append((uid, f))
 
             let name = f.name ?? ""
@@ -191,8 +224,8 @@ final class USBCameraDaemon: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDe
                 "height": f.height,
                 "duration": f.duration,
                 "orientation": Int(f.orientation.rawValue),
-                "creation_date": f.creationDate != nil ? isoFmt.string(from: f.creationDate!) : "",
-                "modification_date": f.modificationDate != nil ? isoFmt.string(from: f.modificationDate!) : "",
+                "creation_date": f.creationDate != nil ? daemon.isoFmt.string(from: f.creationDate!) : "",
+                "modification_date": f.modificationDate != nil ? daemon.isoFmt.string(from: f.modificationDate!) : "",
                 "burst_uuid": f.burstUUID ?? "",
                 "burst_picked": f.burstPicked,
                 "burst_favorite": f.burstFavorite,
@@ -209,14 +242,12 @@ final class USBCameraDaemon: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDe
             }
         }
 
-        if !lines.isEmpty {
-            let joined = lines.joined(separator: "\n") + "\n"
-            try? joined.write(to: catalogFile, atomically: true, encoding: .utf8)
-        }
-        catalogComplete = true
+        let joined = lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
+        try? joined.write(to: daemon.catalogFile, atomically: true, encoding: .utf8)
+        fileMap = files
         status = "syncing_thumbs"
-        writeState()
-        startThumbnailSync()
+        daemon.writeState()
+        startThumbnailSync(orderedFiles)
     }
 
     func normalizeToJPEG(_ rawData: Data) -> Data? {
@@ -234,9 +265,8 @@ final class USBCameraDaemon: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDe
         return CGImageDestinationFinalize(dest) ? (out as Data) : rawData
     }
 
-    func startThumbnailSync() {
-        guard !thumbsRunning else { return }
-        thumbsRunning = true
+    func startThumbnailSync(_ orderedFiles: [(String, ICCameraFile)]) {
+        guard thumbActive == 0 else { return }
         let fm = FileManager.default
         let supportedExts: Set<String> = ["heic", "heif", "jpg", "jpeg", "png", "webp", "tif", "tiff", "dng", "mov", "mp4", "m4v"]
 
@@ -245,7 +275,7 @@ final class USBCameraDaemon: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDe
         for (uid, f) in orderedFiles {
             let ext = ((f.name ?? "") as NSString).pathExtension.lowercased()
             if !supportedExts.contains(ext) { continue }
-            let outURL = thumbsDir.appendingPathComponent("\(uid).jpg")
+            let outURL = daemon.thumbsDir.appendingPathComponent("\(uid).jpg")
             if fm.fileExists(atPath: outURL.path) {
                 preExisting += 1
             } else {
@@ -254,9 +284,9 @@ final class USBCameraDaemon: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDe
         }
         thumbQueue = queue
         thumbNextIdx = 0
-        thumbActive = 0
         thumbsDone = preExisting
-        writeState()
+        thumbsFailed = 0
+        daemon.writeState()
         pumpThumbnails()
     }
 
@@ -266,11 +296,11 @@ final class USBCameraDaemon: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDe
             let (uid, file) = thumbQueue[thumbNextIdx]
             thumbNextIdx += 1
             thumbActive += 1
-            let outURL = thumbsDir.appendingPathComponent("\(uid).jpg")
+            let outURL = daemon.thumbsDir.appendingPathComponent("\(uid).jpg")
             let opts: [ICCameraItemThumbnailOption: Any] = [.imageSourceThumbnailMaxPixelSize: 640]
             file.requestThumbnailData(options: opts) { [weak self] data, _ in
                 DispatchQueue.main.async {
-                    guard let self = self else { return }
+                    guard let self, self.generation == self.daemon.sessionGeneration else { return }
                     self.thumbActive -= 1
                     if let raw = data, let jpg = self.normalizeToJPEG(raw) {
                         try? jpg.write(to: outURL, options: .atomic)
@@ -279,28 +309,21 @@ final class USBCameraDaemon: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDe
                         self.thumbsFailed += 1
                     }
                     if (self.thumbsDone + self.thumbsFailed) % 50 == 0 {
-                        self.writeState()
+                        self.daemon.writeState()
                     }
-                    if self.thumbNextIdx >= self.thumbQueue.count && self.thumbActive == 0 {
-                        self.thumbsRunning = false
-                        self.status = "ready"
-                        self.writeState()
-                    } else {
-                        self.pumpThumbnails()
-                    }
+                    self.pumpThumbnails()
                 }
             }
         }
-        if thumbQueue.isEmpty && thumbActive == 0 {
-            thumbsRunning = false
+        if thumbNextIdx == thumbQueue.count && thumbActive == 0 {
             status = "ready"
-            writeState()
+            daemon.writeState()
         }
     }
 
-    func pollDownloadRequests() {
+    func pollDownloadRequests(files: [String: ICCameraFile]) {
         let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(at: requestsDir, includingPropertiesForKeys: nil) else { return }
+        guard let entries = try? fm.contentsOfDirectory(at: daemon.requestsDir, includingPropertiesForKeys: nil) else { return }
         let jsonFiles = entries.filter { $0.pathExtension == "json" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
         guard let reqFile = jsonFiles.first else { return }
 
@@ -313,66 +336,103 @@ final class USBCameraDaemon: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDe
             return
         }
         try? fm.removeItem(at: reqFile)
-        processingRequest = true
 
         let outDir = URL(fileURLWithPath: outDirStr, isDirectory: true)
-        try? fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+        // ImageCaptureCore writes before calling back. Only an accepted completion may publish a file.
+        let stagingDir = outDir.appendingPathComponent(".echoframe-\(UUID().uuidString)", isDirectory: true)
 
         var downloaded: [String: String] = [:]
         var errors: [String: String] = [:]
         var idx = 0
+        var progress: Progress?
+
+        func finish() {
+            cancelDownload = nil
+            let resp: [String: Any] = [
+                "request_id": reqID,
+                "downloaded": downloaded,
+                "errors": errors,
+                "completed_at": daemon.isoFmt.string(from: Date())
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: resp, options: [.prettyPrinted]) {
+                try? data.write(to: daemon.responsesDir.appendingPathComponent("\(reqID).json"), options: .atomic)
+            }
+            try? fm.removeItem(at: stagingDir)
+        }
+
+        cancelDownload = {
+            for uid in usbIDs where downloaded[uid] == nil && errors[uid] == nil {
+                errors[uid] = "camera_session_changed"
+            }
+            finish()
+            progress?.cancel()
+        }
 
         func downloadNext() {
-            if idx >= usbIDs.count {
-                let resp: [String: Any] = [
-                    "request_id": reqID,
-                    "downloaded": downloaded,
-                    "errors": errors,
-                    "completed_at": isoFmt.string(from: Date())
+            while idx < usbIDs.count {
+                let uid = usbIDs[idx]
+                idx += 1
+                guard let file = files[uid] else {
+                    errors[uid] = "not_found_in_catalog"
+                    continue
+                }
+                let ext = ((file.name ?? "") as NSString).pathExtension
+                let saveName = ext.isEmpty ? uid : (uid.lowercased().hasSuffix(".\(ext.lowercased())") ? uid : "\(uid).\(ext)")
+                let targetPath = outDir.appendingPathComponent(saveName)
+                if fm.fileExists(atPath: targetPath.path) {
+                    downloaded[uid] = targetPath.path
+                    continue
+                }
+                do {
+                    try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+                } catch {
+                    errors[uid] = error.localizedDescription
+                    continue
+                }
+                let opts: [ICDownloadOption: Any] = [
+                    .downloadsDirectoryURL: stagingDir,
+                    .saveAsFilename: saveName,
+                    .overwrite: true
                 ]
-                if let respData = try? JSONSerialization.data(withJSONObject: resp, options: [.prettyPrinted]) {
-                    try? respData.write(to: responsesDir.appendingPathComponent("\(reqID).json"), options: .atomic)
-                }
-                processingRequest = false
-                return
-            }
-            let uid = usbIDs[idx]
-            idx += 1
-            guard let file = fileMap[uid] else {
-                errors[uid] = "not_found_in_catalog"
-                downloadNext()
-                return
-            }
-            let ext = ((file.name ?? "") as NSString).pathExtension
-            let saveName = ext.isEmpty ? uid : (uid.lowercased().hasSuffix(".\(ext.lowercased())") ? uid : "\(uid).\(ext)")
-            let targetPath = outDir.appendingPathComponent(saveName)
-            if fm.fileExists(atPath: targetPath.path) {
-                downloaded[uid] = targetPath.path
-                downloadNext()
-                return
-            }
-            let opts: [ICDownloadOption: Any] = [
-                .downloadsDirectoryURL: outDir,
-                .saveAsFilename: saveName,
-                .overwrite: true
-            ]
-            _ = file.requestDownload(options: opts) { savedFilename, err in
-                DispatchQueue.main.async {
-                    if let err = err {
-                        errors[uid] = err.localizedDescription
-                    } else {
-                        let actualName = savedFilename ?? saveName
-                        downloaded[uid] = outDir.appendingPathComponent(actualName).path
+                progress = file.requestDownload(options: opts) { savedFilename, err in
+                    DispatchQueue.main.async {
+                        guard self.generation == self.daemon.sessionGeneration else {
+                            try? fm.removeItem(at: stagingDir)
+                            return
+                        }
+                        progress = nil
+                        if let err {
+                            errors[uid] = err.localizedDescription
+                        } else {
+                            let name = savedFilename ?? saveName
+                            let destination = outDir.appendingPathComponent(name)
+                            do {
+                                try fm.moveItem(at: stagingDir.appendingPathComponent(name), to: destination)
+                                downloaded[uid] = destination.path
+                            } catch {
+                                errors[uid] = error.localizedDescription
+                            }
+                        }
+                        downloadNext()
                     }
-                    downloadNext()
                 }
+                return
             }
+            finish()
         }
         downloadNext()
     }
 
-    func device(_ device: ICDevice, didCloseSessionWithError error: (any Error)?) {}
-    func didRemove(_ device: ICDevice) {}
+    func device(_ device: ICDevice, didCloseSessionWithError error: (any Error)?) {
+        guard accepts(device) else { return }
+        daemon.disconnect(self)
+    }
+
+    func didRemove(_ device: ICDevice) {
+        guard accepts(device) else { return }
+        daemon.disconnect(self)
+    }
+
     func cameraDevice(_ camera: ICCameraDevice, didAdd items: [ICCameraItem]) {}
     func cameraDevice(_ camera: ICCameraDevice, didRemove items: [ICCameraItem]) {}
     func cameraDevice(_ camera: ICCameraDevice, didRenameItems items: [ICCameraItem]) {}
