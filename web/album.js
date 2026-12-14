@@ -175,17 +175,6 @@
     var nextSlot = activeSlot === 'a' ? 'b' : 'a';
 
     incoming.hidden = false;
-    if (incoming.getAttribute('data-loaded-src') === slide.src) {
-      incoming.alt = slide.label || '';
-      incoming.className = 'slide-layer is-visible';
-      outgoing.className = 'slide-layer';
-      activeSlot = nextSlot;
-      applyAmbientGlow(slide.accent_rgb);
-      updateCaptionOverlay(slide);
-      preloadNextSlide();
-      return;
-    }
-
     incoming.onload = function () {
       incoming.onload = null;
       incoming.setAttribute('data-loaded-src', slide.src);
@@ -197,6 +186,10 @@
       updateCaptionOverlay(slide);
       preloadNextSlide();
     };
+    if (incoming.getAttribute('data-loaded-src') === slide.src) {
+      incoming.onload();
+      return;
+    }
     incoming.onerror = function () {
       incoming.onerror = null;
       el('connection').textContent = 'Photo unavailable offline — skipping';
@@ -235,14 +228,11 @@
 
   function scheduleAdvance() {
     if (slideTimer) {
-      clearInterval(slideTimer);
+      clearTimeout(slideTimer);
       slideTimer = null;
     }
     if (started && !paused) {
-      slideTimer = setInterval(function () {
-        index = (index + 1) % count();
-        renderCurrent();
-      }, intervalSec * 1000);
+      slideTimer = setTimeout(function () { move(1); }, intervalSec * 1000);
     }
     el('pause').textContent = paused ? 'Resume' : 'Pause';
   }
