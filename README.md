@@ -102,12 +102,12 @@ See [`docs/echo-show-ad-architecture.md`](docs/echo-show-ad-architecture.md) for
 
 ### 6. Optional: Local LAN Server or Private Cloudflare R2 Web Frame
 
-These need the web/webOS/Worker assets, so run them from a clone (`git clone https://github.com/lifan-builds/echoframe.git && cd echoframe && uv sync`):
+The release wheel includes the LAN server and web UI. Run the command below in the environment where you installed the wheel. From a clone, use `uv run python` in place of `python`.
 
 ```bash
 # Serve /, /gallery, and /remote over home Wi-Fi:
 WIFI_IP=$(ipconfig getifaddr en0)
-uv run python -m echoframe.serve_album --host "$WIFI_IP" --port 8765
+python -m echoframe.serve_album --host "$WIFI_IP" --port 8765
 ```
 
 | Route | Purpose |
@@ -116,7 +116,7 @@ uv run python -m echoframe.serve_album --host "$WIFI_IP" --port 8765
 | `http://<WIFI_IP>:8765/gallery` | **Semantic Gallery** — Natural-language `text-embedding-3-large` search, channel tabs, one-click cast & hide |
 | `http://<WIFI_IP>:8765/remote` | **Pocket Remote** — Transport (`Prev` / `Pause` / `Next`), prompt casting, cadence (`10s / 30s / 60s / 5m`), live display heartbeats |
 
-To deploy an always-on private edge mirror on Cloudflare Workers + R2 (`$0/mo` free tier), copy `wrangler.jsonc.example` to `wrangler.jsonc` and run `uv run python -m echoframe.stage_cloud_bundle --generate-key` + `--push`.
+For Cloudflare or webOS, start from a clone (`git clone https://github.com/lifan-builds/echoframe.git && cd echoframe && uv sync`). To deploy an always-on private edge mirror on Cloudflare Workers + R2 (`$0/mo` free tier), copy `wrangler.jsonc.example` to `wrangler.jsonc` and run `uv run python -m echoframe.stage_cloud_bundle --generate-key` + `--push`.
 
 ### 7. Optional: Rooted LG webOS TV Idle Screensaver, No Signal Gallery & TV App
 

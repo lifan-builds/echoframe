@@ -32,8 +32,8 @@ from echoframe.gateway_client import (
     resolve_serve_gateway_config,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
-WEB = ROOT / "web"
+PACKAGE = Path(__file__).resolve().parent
+WEB = PACKAGE / "web" if (PACKAGE / "web").is_dir() else PACKAGE.parent / "web"
 DEFAULT_CURATED_DIR = Path.cwd() / "data" / "album"
 PROFILE_PATH = Path.cwd() / "private" / "profile.json"
 _PROFILE = json.loads(PROFILE_PATH.read_text(encoding="utf-8")) if PROFILE_PATH.is_file() else {}
