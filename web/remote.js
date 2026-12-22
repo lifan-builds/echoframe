@@ -27,6 +27,7 @@
     const card = el('now-playing');
     if (card) card.classList.add('is-offline');
     el('now-title').textContent = 'Frame status unavailable';
+    el('channel-link').textContent = '';
     el('now-meta').textContent = detail || 'Connection lost — retrying…';
 
     const list = el('heartbeat-list');
@@ -73,9 +74,11 @@
     const slides = state.slides || [];
     const matched = slides.find((s) => s.id === activeDisplaySlideId) || slides[0];
     if (matched) {
+      el('now-thumb').hidden = false;
       el('now-thumb').src = matched.src;
       el('now-title').textContent = matched.display_caption || matched.label || 'Active Slide';
     } else {
+      el('now-thumb').hidden = true;
       el('now-title').textContent = 'Demo Mode';
     }
 
@@ -83,7 +86,9 @@
     const chTitle = state.active_channel === 'search' && state.active_query
       ? `“${state.active_query}”`
       : (chObj ? chObj.name : state.active_channel);
-    el('now-meta').textContent = `${chTitle} · ${slides.length} slides · every ${state.interval_sec}s`;
+    el('channel-link').textContent = chTitle + ' (' + slides.length + ')';
+    el('now-meta').textContent = [matched && matched.date_label, state.paused ? 'Paused' : `Every ${state.interval_sec}s`]
+      .filter(Boolean).join(' · ');
 
     el('btn-pause').textContent = state.paused ? 'Resume' : 'Pause';
     el('btn-captions').textContent = state.show_captions ? 'Shown' : 'Hidden';
@@ -92,27 +97,32 @@
     for (const b of document.querySelectorAll('.seg-btn')) {
       const sec = Number(b.getAttribute('data-sec'));
       b.classList.toggle('is-active', sec === state.interval_sec);
+      b.ariaPressed = String(sec === state.interval_sec);
     }
 
     const chWrap = el('remote-channels');
-    chWrap.innerHTML = '';
-    for (const ch of state.channels || []) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'channel-row' + (ch.id === state.active_channel ? ' is-active' : '');
-      const left = document.createElement('div');
-      const strong = document.createElement('strong');
-      strong.textContent = ch.name;
-      const desc = document.createElement('span');
-      desc.textContent = ch.description || '';
-      left.append(strong, desc);
-      const count = document.createElement('span');
-      count.className = 'badge-count';
-      count.textContent = String(ch.count);
-      btn.append(left, count);
+    const channels = state.channels || [];
+    for (const [index, ch] of channels.entries()) {
+      let btn = chWrap.children[index];
+      if (!btn) {
+        btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'channel-row';
+        const left = document.createElement('div');
+        left.append(document.createElement('strong'), document.createElement('span'));
+        const count = document.createElement('span');
+        count.className = 'badge-count';
+        btn.append(left, count);
+        chWrap.appendChild(btn);
+      }
+      btn.classList.toggle('is-active', ch.id === state.active_channel);
+      btn.ariaPressed = String(ch.id === state.active_channel);
+      btn.querySelector('strong').textContent = ch.name;
+      btn.querySelector('div span').textContent = ch.description || '';
+      btn.querySelector('.badge-count').textContent = String(ch.count);
       btn.onclick = () => sendControl({ channel: ch.id }, `Switched to ${ch.name}`);
-      chWrap.appendChild(btn);
     }
+    while (chWrap.childElementCount > channels.length) chWrap.lastChild.remove();
   }
 
   async function refreshStatus() {
@@ -152,19 +162,12 @@
         nameLine.append(dot, title);
 
         const sub = document.createElement('div');
-        sub.style.fontSize = '12.5px';
-        sub.style.color = 'var(--ink-secondary)';
-        sub.style.maxWidth = '250px';
-        sub.style.overflow = 'hidden';
-        sub.style.textOverflow = 'ellipsis';
-        sub.style.whiteSpace = 'nowrap';
+        sub.className = 'display-caption';
         sub.textContent = c.current_caption ? `Showing: ${c.current_caption}` : 'Connected on local Wi-Fi';
         left.append(nameLine, sub);
 
         const right = document.createElement('span');
         right.className = 'tabular';
-        right.style.fontSize = '12.5px';
-        right.style.color = 'var(--ink-secondary)';
         right.textContent = formatAgo(c.last_seen);
         row.append(left, right);
         list.appendChild(row);

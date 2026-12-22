@@ -12,6 +12,7 @@
   let searchError = null;
   let searchSeq = 0;
   let inspectedSlide = null;
+  let inspectedTile = null;
   let toastTimer = null;
 
   function clearSearchState() {
@@ -21,6 +22,7 @@
     searchError = null;
     el('search-input').value = '';
     el('clear-search').hidden = true;
+    el('ideas').hidden = false;
   }
 
   function showToast(msg) {
@@ -73,34 +75,47 @@
     const years = st.years ? Object.keys(st.years) : [];
     const spanTxt = years.length >= 2 ? `${years[0]}–${years[years.length - 1]}` : '';
     el('album-summary').textContent =
-      `${st.curated_photos || 0} curated iPhone photos & ${st.diptych_slides || 0} diptychs` +
-      (spanTxt ? ` (${spanTxt})` : '') +
-      ` · Zero\u00a0cloud\u00a0uploads.`;
+      [`${st.curated_photos || 0} photos`, st.diptych_slides && `${st.diptych_slides} diptychs`, spanTxt]
+        .filter(Boolean).join(' · ');
 
     const chObj = (album.channels || []).find((c) => c.id === state.active_channel);
     const chLabel = state.active_channel === 'search' && state.active_query
-      ? `Semantic Search: “${state.active_query}”`
+      ? `“${state.active_query}”`
       : (chObj ? chObj.name : state.active_channel || 'Ambient Mix');
     el('live-status').innerHTML =
-      `Now cast on displays: <strong></strong> · ${state.interval_sec || 10}s interval` +
-      (state.paused ? ' (Paused)' : '');
+      `On frame: <strong></strong> · ${state.paused ? 'Paused' : (state.interval_sec || 10) + 's'}`;
     el('live-status').querySelector('strong').textContent = chLabel;
   }
 
   function renderChannelTabs() {
     const strip = el('channel-strip');
+    const menu = el('channel-menu');
     strip.innerHTML = '';
+    menu.innerHTML = '';
     if (!album) return;
 
     const channels = [...(album.channels || [])];
+    if (searchResults !== null || searchError) {
+      const opt = document.createElement('option');
+      opt.textContent = 'Search results';
+      opt.selected = opt.disabled = true;
+      menu.appendChild(opt);
+    }
     const hiddenCount = (album.slides || []).filter((s) => s.hidden).length;
     if (hiddenCount > 0) {
       channels.push({ id: 'hidden', name: 'Hidden', count: hiddenCount });
+    } else if (selectedChannel === 'hidden') {
+      selectedChannel = 'smart_frame';
     }
 
     for (const ch of channels) {
       if (ch.id === 'search') continue;
       const isSelected = searchResults === null && searchError === null && selectedChannel === ch.id;
+      const option = document.createElement('option');
+      option.value = ch.id;
+      option.textContent = ch.name;
+      option.selected = isSelected;
+      menu.appendChild(option);
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'channel-tab' + (isSelected ? ' is-active' : '');
@@ -112,14 +127,20 @@
       countSpan.className = 'count';
       countSpan.textContent = String(ch.count);
       btn.append(labelSpan, countSpan);
-      btn.onclick = () => {
-        clearSearchState();
-        selectedChannel = ch.id;
-        renderAll();
-      };
+      btn.onclick = () => selectChannel(ch.id);
       strip.appendChild(btn);
     }
   }
+
+  function selectChannel(id) {
+    clearSearchState();
+    selectedChannel = id;
+    renderAll();
+    const selected = el('channel-strip').querySelector('[aria-selected="true"]');
+    if (selected) selected.focus();
+  }
+
+  el('channel-menu').onchange = (e) => selectChannel(e.target.value);
 
   function renderWall() {
     const wall = el('photo-wall');
@@ -133,7 +154,7 @@
     if (searchError !== null) {
       viewCount.textContent = `Search failed for “${searchError.query}”`;
       viewCount.classList.add('is-error');
-      el('cast-label').textContent = selectedChannel === 'hidden' ? 'Cast Ambient Mix' : `Cast ${cname} to Display`;
+      el('cast-btn').disabled = true;
       el('search-error-title').textContent = 'Search unavailable';
       el('search-error-detail').textContent =
         `Could not search for “${searchError.query}” (${searchError.message}). Check that the EchoFrame server is running and try again.`;
@@ -146,20 +167,20 @@
     searchErrorBox.hidden = true;
     const items = slidesForView();
 
-    if (searchResults !== null) {
-      viewCount.textContent = `${items.length} semantic matches for “${activeSearchQuery}”`;
-      el('cast-label').textContent = `Cast “${activeSearchQuery}” to Display`;
-    } else {
-      viewCount.textContent = `${items.length} slides in ${cname}`;
-      el('cast-label').textContent = selectedChannel === 'hidden' ? 'Cast Ambient Mix' : `Cast ${cname} to Display`;
-    }
+    viewCount.textContent = searchResults !== null
+      ? `${items.length} ${items.length === 1 ? 'match' : 'matches'} for “${activeSearchQuery}”`
+      : `${items.length} ${items.length === 1 ? 'slide' : 'slides'} in ${cname}`;
+    el('cast-btn').disabled = !items.length;
+    el('cast-label').textContent = searchResults !== null ? 'Cast results'
+      : selectedChannel === 'hidden' ? 'Cast Ambient Mix' : 'Cast to frame';
 
     emptyState.hidden = items.length > 0;
 
     for (const slide of items) {
       const fig = document.createElement('figure');
-      fig.className = 'photo-tile' + (slide.kind === 'diptych' ? ' is-diptych' : '');
+      fig.className = 'photo-tile';
       fig.tabIndex = 0;
+      fig.role = 'button';
 
       const frame = document.createElement('div');
       frame.className = 'tile-frame';
@@ -177,41 +198,49 @@
       title.textContent = slide.display_caption || slide.label || '';
       const meta = document.createElement('span');
       meta.className = 'tile-meta';
-      meta.textContent = [slide.age_badge, slide.date_label].filter(Boolean).join(' · ');
+      meta.textContent = [slide.date_label || slide.year, slide.age_badge].filter(Boolean).join(' · ');
       capRow.append(title, meta);
 
       fig.append(frame, capRow);
-      fig.onclick = () => openLightbox(slide);
+      fig.onclick = () => openLightbox(slide, fig);
       fig.onkeydown = (e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
-          openLightbox(slide);
+          openLightbox(slide, fig);
         }
       };
       wall.appendChild(fig);
     }
   }
 
-  function openLightbox(slide) {
+  function openLightbox(slide, tile) {
     inspectedSlide = slide;
-    el('lb-img').src = slide.src;
-    el('lb-img').alt = slide.display_caption || '';
+    inspectedTile = tile;
+    const img = el('lb-img');
+    img.alt = slide.display_caption || slide.label || '';
     el('lb-title').textContent = slide.display_caption || slide.label || '';
     const details = [
+      slide.date_label || slide.year,
       slide.age_badge,
-      slide.date_label,
-      slide.kind === 'diptych' ? '16:10 Portrait Diptych' : `${slide.orientation || 'Photo'}`,
-      `Score ${slide.frame_score || ''}`,
-      slide.resolution_tier === 'full_2048' ? '2048px USB Original' : '640px Normalized',
+      slide.kind === 'diptych' ? 'Portrait diptych' : slide.orientation,
+      slide.frame_score && `Score ${slide.frame_score}`,
     ].filter(Boolean);
-    el('lb-meta').textContent = details.join('  ·  ');
-    el('lb-hide').textContent = slide.hidden ? 'Restore to Frame' : 'Hide from Frame';
+    el('lb-meta').textContent = details.join(' · ');
+    img.onload = () => {
+      el('lb-meta').textContent = [...details, `${img.naturalWidth} × ${img.naturalHeight} px`].join(' · ');
+    };
+    img.src = slide.src;
+    el('lb-hide').textContent = slide.hidden ? 'Restore to frame' : 'Hide from frame';
+    el('gallery').inert = el('view-header').inert = true;
     el('lightbox').hidden = false;
     el('lb-close').focus();
   }
 
   function closeLightbox() {
     el('lightbox').hidden = true;
+    el('gallery').inert = el('view-header').inert = false;
+    if (inspectedTile) inspectedTile.focus();
+    inspectedTile = null;
     inspectedSlide = null;
   }
 
@@ -226,13 +255,17 @@
     searchError = null;
     el('search-error').hidden = true;
     el('view-count').classList.remove('is-error');
-    el('view-count').textContent = `Searching OpenAI embeddings for “${q}”…`;
+    el('view-count').textContent = `Searching for “${q}”…`;
+    el('cast-btn').disabled = true;
+    el('clear-search').hidden = false;
+    el('ideas').hidden = true;
+    el('suggestions').hidden = true;
+    el('ideas').ariaExpanded = 'false';
     try {
       const data = await apiGet(`/api/search?q=${encodeURIComponent(q)}&limit=42`);
       if (seq !== searchSeq) return;
       activeSearchQuery = q;
       searchResults = data.results || [];
-      el('clear-search').hidden = false;
       renderAll();
     } catch (err) {
       if (seq !== searchSeq) return;
@@ -242,7 +275,6 @@
         query: q,
         message: err && err.message ? err.message : 'network error',
       };
-      el('clear-search').hidden = false;
       renderAll();
       showToast('Search unavailable — check server connection.');
     }
@@ -278,7 +310,9 @@
       album = await apiGet('/api/album');
       renderAll();
     } catch (err) {
-      el('live-status').textContent = 'Cannot load album — verify serve_album.py is running.';
+      el('album-summary').textContent = 'Album unavailable';
+      el('live-status').textContent = 'Check the frame connection and reload.';
+      el('cast-btn').disabled = true;
     }
   }
 
@@ -303,6 +337,10 @@
     renderAll();
   };
 
+  el('ideas').onclick = () => {
+    el('suggestions').hidden = !el('suggestions').hidden;
+    el('ideas').ariaExpanded = String(!el('suggestions').hidden);
+  };
   for (const chip of document.querySelectorAll('.prompt-chip')) {
     chip.onclick = () => {
       const q = chip.getAttribute('data-query') || '';

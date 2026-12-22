@@ -20,6 +20,7 @@
   var serverRevision = 0;
   var lastCommandSeq = 0;
   var slideTimer = null;
+  var controlsTimer = null;
   var demoColors = ['#17343c', '#35293d', '#3a3222'];
   var demoTitles = ['Room for<br>your memories.', 'A quieter<br>home screen.', 'Made for<br>your table.'];
   var reducedMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
@@ -132,15 +133,7 @@
   }
 
   function applyAmbientGlow(rgb) {
-    var glow = el('ambient-glow');
-    if (!rgb || rgb.length < 3) {
-      glow.style.background = 'radial-gradient(ellipse at 50% 50%, rgba(36,46,62,0.40) 0%, rgba(8,10,15,0.98) 76%)';
-      return;
-    }
-    var r = parseInt(rgb[0], 10) || 28;
-    var g = parseInt(rgb[1], 10) || 36;
-    var b = parseInt(rgb[2], 10) || 48;
-    glow.style.background = 'radial-gradient(ellipse at 50% 50%, rgba(' + r + ',' + g + ',' + b + ',0.44) 0%, rgba(8,10,15,0.98) 78%)';
+    el('ambient-glow').style.backgroundColor = rgb ? 'rgb(' + rgb.join(',') + ')' : '';
   }
 
   function updateCaptionOverlay(slide) {
@@ -151,9 +144,8 @@
     }
     var titleText = slide.display_caption || slide.label || '';
     var parts = [];
-    var badge = slide.age_badge || '';
-    if (badge) { parts.push(badge); }
-    if (slide.date_label) { parts.push(slide.date_label); }
+    if (slide.date_label || slide.year) { parts.push(slide.date_label || slide.year); }
+    if (slide.age_badge) { parts.push(slide.age_badge); }
     if (activeChannel === 'search' && activeQuery) {
       parts.push('“' + activeQuery + '”');
     }
@@ -174,11 +166,18 @@
     var outgoing = activeSlot === 'a' ? el('photo-a') : el('photo-b');
     var nextSlot = activeSlot === 'a' ? 'b' : 'a';
 
+    /* A settings change or a quick return can leave the same slide on screen. */
+    if (outgoing.getAttribute('data-loaded-src') === slide.src) {
+      incoming.onload = incoming.onerror = null;
+      outgoing.hidden = false;
+      updateCaptionOverlay(slide);
+      return;
+    }
     incoming.hidden = false;
     incoming.onload = function () {
       incoming.onload = null;
       incoming.setAttribute('data-loaded-src', slide.src);
-      incoming.alt = slide.label || '';
+      incoming.alt = slide.display_caption || slide.label || '';
       incoming.className = 'slide-layer is-visible';
       outgoing.className = 'slide-layer';
       activeSlot = nextSlot;
@@ -190,6 +189,7 @@
       incoming.onload();
       return;
     }
+    incoming.removeAttribute('data-loaded-src');
     incoming.onerror = function () {
       incoming.onerror = null;
       el('connection').textContent = 'Photo unavailable offline — skipping';
@@ -200,17 +200,45 @@
     incoming.src = slide.src;
   }
 
+  /* Keep only the visible strip in memory, even for a large library. */
+  function updateFilmstrip() {
+    if (el('controls').hidden) { return; }
+    var strip = el('filmstrip');
+    var size = slides.length > 1 ? Math.min(6, slides.length) : 0;
+    var start = Math.max(0, Math.min(index - 2, slides.length - size));
+    var i, button, slide;
+    while (strip.children.length > size) { strip.removeChild(strip.lastChild); }
+    for (i = 0; i < size; i++) {
+      slide = slides[start + i];
+      button = strip.children[i];
+      if (!button) {
+        button = document.createElement('button');
+        button.type = 'button';
+        button.appendChild(new Image());
+        button.firstChild.alt = '';
+        button.onclick = function () { move(Number(this.value) - index); };
+        strip.appendChild(button);
+      }
+      button.value = start + i;
+      button.setAttribute('aria-label', (start + i + 1) + '. ' + (slide.display_caption || slide.label || 'Photo'));
+      button.setAttribute('aria-current', String(start + i === index));
+      if (button.firstChild.getAttribute('src') !== slide.src) {
+        button.firstChild.src = slide.src;
+      }
+    }
+  }
+
   function renderCurrent() {
     var total = count();
     if (index >= total) { index = 0; }
     if (index < 0) { index = 0; }
 
-    var channelBadge = '';
-    if (activeChannel === 'search' && activeQuery) {
-      channelBadge = ' · ' + activeQuery;
-    }
-    el('counter').textContent = (index + 1) + ' / ' + total + (slides.length ? channelBadge : ' · demo');
-    el('toggle-captions').textContent = showCaptions ? 'Captions: On' : 'Captions: Off';
+    el('counter').textContent = (index + 1) + ' / ' + total + (slides.length ? '' : ' · demo');
+    el('toggle-captions').setAttribute('aria-pressed', String(showCaptions));
+    el('toggle-clock').setAttribute('aria-pressed', String(showClock));
+    el('interval-label').textContent = intervalSec % 60 ? intervalSec + 's' : (intervalSec / 60) + ' min';
+    el('interval').value = intervalSec;
+    updateFilmstrip();
 
     if (slides.length) {
       el('demo').hidden = true;
@@ -234,7 +262,9 @@
     if (started && !paused) {
       slideTimer = setTimeout(function () { move(1); }, intervalSec * 1000);
     }
-    el('pause').textContent = paused ? 'Resume' : 'Pause';
+    el('pause').title = paused ? 'Resume' : 'Pause';
+    el('pause').setAttribute('aria-label', el('pause').title);
+    el('pause').className = paused ? 'is-paused' : '';
   }
 
   function move(step) {
@@ -243,34 +273,60 @@
     scheduleAdvance();
   }
 
+  function revealControlsButton() {
+    if (!started || !el('controls').hidden) { return; }
+    clearTimeout(controlsTimer);
+    el('show-controls').className = '';
+    controlsTimer = setTimeout(function () {
+      el('show-controls').className = 'quiet';
+    }, 4000);
+  }
+
+  function setSettingsVisible(visible) {
+    el('settings').hidden = !visible;
+    el('show-settings').setAttribute('aria-expanded', String(visible));
+    if (visible) { el('close-settings').focus(); }
+  }
+
   function setControlsVisible(visible) {
+    setSettingsVisible(false);
+    el('frame-root').className = visible ? 'controls-open' : 'playing';
     el('controls').hidden = !visible;
     el('show-controls').hidden = visible;
     el('show-controls').setAttribute('aria-expanded', String(visible));
+    if (visible) {
+      updateFilmstrip();
+    } else {
+      el('filmstrip').innerHTML = '';
+      revealControlsButton();
+    }
   }
 
   function requestFullScreen() {
+    if (document.fullscreenElement || document.webkitFullscreenElement) {
+      (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+      return;
+    }
     var root = document.documentElement;
     var method = root.requestFullscreen || root.webkitRequestFullscreen;
     if (!method) {
-      el('connection').textContent = 'Full screen unavailable; use Silk menu';
+      el('connection').textContent = 'Full screen unavailable. Try the browser menu.';
+      setSettingsVisible(true);
       return;
     }
     var res = method.call(root);
     if (res && res.catch) {
       res.catch(function () {
         el('connection').textContent = 'Full screen declined by browser';
+        setSettingsVisible(true);
       });
     }
   }
 
   function populateChannelSelect() {
     var sel = el('channel-select');
-    if (!channels || !channels.length) {
-      sel.hidden = true;
-      return;
-    }
-    sel.hidden = false;
+    el('album-picker').hidden = !channels.length;
+    if (!channels.length) { return; }
     sel.innerHTML = '';
     var i, opt, ch;
     for (i = 0; i < channels.length; i++) {
@@ -280,6 +336,8 @@
       opt.textContent = ch.name + ' (' + ch.count + ')';
       if (ch.id === activeChannel) {
         opt.selected = true;
+        el('channel-name').textContent = ch.name;
+        el('album-name').textContent = ch.name;
       }
       sel.appendChild(opt);
     }
@@ -403,6 +461,7 @@
     pingServer();
   }
 
+  el('stage').onmousemove = revealControlsButton;
   el('start').onclick = function () { startAlbum(el('keep-open').checked); };
   el('previous').onclick = function () { move(-1); };
   el('next').onclick = function () { move(1); };
@@ -416,30 +475,52 @@
     renderCurrent();
     requestJson('POST', '/api/control', { show_captions: showCaptions }, function () {});
   };
-  el('channel-select').onchange = function () {
-    var chosen = el('channel-select').value;
-    requestJson('POST', '/api/control', { channel: chosen }, function (err, resp) {
+  function changeSetting(payload) {
+    requestJson('POST', '/api/control', payload, function (err, resp) {
       if (!err && resp && resp.state) {
         applyServerState(resp.state, false);
+      } else {
+        el('channel-select').value = activeChannel;
+        el('interval').value = intervalSec;
+        el('connection').textContent = 'Could not update the frame. Check your connection.';
+        setSettingsVisible(true);
       }
     });
+  }
+  el('channel-select').onchange = function () { changeSetting({ channel: this.value }); };
+  el('interval').onchange = function () { changeSetting({ interval_sec: Number(this.value) }); };
+  el('toggle-clock').onclick = function () { changeSetting({ show_clock: !showClock }); };
+  el('show-settings').onclick = function () { setSettingsVisible(el('settings').hidden); };
+  el('close-settings').onclick = function () {
+    setSettingsVisible(false);
+    el('show-settings').focus();
   };
   el('fullscreen').onclick = requestFullScreen;
+  document.onfullscreenchange = document.onwebkitfullscreenchange = function () {
+    var full = document.fullscreenElement || document.webkitFullscreenElement;
+    el('fullscreen').title = full ? 'Exit full screen' : 'Full screen';
+    el('fullscreen').setAttribute('aria-label', el('fullscreen').title);
+  };
   el('show-controls').onclick = function () { setControlsVisible(true); el('previous').focus(); };
   el('hide-controls').onclick = function () { setControlsVisible(false); el('show-controls').focus(); };
 
   el('stage').onclick = function () {
     if (!started) { return; }
+    if (!el('settings').hidden) { el('close-settings').click(); return; }
     setControlsVisible(el('controls').hidden);
   };
 
   document.onkeydown = function (event) {
     var tag = event.target && event.target.tagName ? event.target.tagName : '';
-    if (!started || tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT') { return; }
+    if (event.key === 'Escape' && !el('settings').hidden) {
+      el('close-settings').click();
+      return;
+    }
+    if (!started || tag === 'INPUT' || tag === 'SELECT') { return; }
     if (event.key === 'ArrowRight') { move(1); }
     if (event.key === 'ArrowLeft') { move(-1); }
     if (event.key === 'Escape') { setControlsVisible(true); }
-    if (event.key === ' ') {
+    if (event.key === ' ' && tag !== 'BUTTON') {
       event.preventDefault();
       paused = !paused;
       scheduleAdvance();
@@ -451,8 +532,8 @@
     if (!err && state) {
       applyServerState(state, true);
       el('intro').textContent = slides.length
-        ? (slides.length + ' curated slides ready · changing every ' + intervalSec + 's with ambient color matte.')
-        : 'Three-slide connection demo ready. Run extract_iphone_album.py or pass --photos.';
+        ? (slides.length + (slides.length === 1 ? ' slide' : ' slides') + ' · Every ' + intervalSec + ' seconds')
+        : 'Three-slide demo. To show photos, start the server with --photos.';
       el('start').disabled = false;
       if (/(?:^|[?&])autostart=1(?:&|$)/.test(window.location.search)) {
         startAlbum(false);
@@ -475,6 +556,7 @@
         return;
       }
       slides = data.photos || [];
+      populateChannelSelect();
       el('intro').textContent = slides.length
         ? (slides.length + ' photos ready · changing every 10 seconds.')
         : 'Three-slide connection demo ready.';
