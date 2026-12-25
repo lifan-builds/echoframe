@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable, Mapping
+import http.client
 import json
 import os
 from pathlib import Path
@@ -141,12 +142,6 @@ def extract_message_text(content: Any) -> str:
 def parse_json_object(raw_text: Any) -> Dict[str, Any]:
     """Parse a JSON object from model output, tolerating list content blocks and markdown fences."""
     txt = extract_message_text(raw_text).strip()
-    try:
-        parsed = json.loads(txt)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
     fenced = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.IGNORECASE | re.DOTALL).strip()
     try:
         parsed = json.loads(fenced)
@@ -233,7 +228,7 @@ class LocalGateway:
             )
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    return json.loads(resp.read().decode("utf-8"))
+                    raw_resp = resp.read()
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", "ignore")
                 last_err = RuntimeError(f"HTTP {exc.code} on {path}: {detail[:320]}")
@@ -248,12 +243,13 @@ class LocalGateway:
                     time.sleep(1.4 * (attempt + 1))
                     continue
                 raise last_err from exc
-            except Exception as exc:
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
                 last_err = exc
                 if attempt + 1 < retries:
                     time.sleep(1.4 * (attempt + 1))
                     continue
                 raise
+            return json.loads(raw_resp.decode("utf-8"))
         raise RuntimeError(f"Gateway request failed on {path}: {last_err}")
 
     def evaluate_ambient_photo(self, item: Dict[str, Any], model: Optional[str] = None) -> Dict[str, Any]:

@@ -270,6 +270,74 @@ class StandaloneExportAndCloudTests(unittest.TestCase):
         self.assertEqual([p.name for p in delta_dir.iterdir()], ["p_001.jpg"])
         self.assertEqual(summary3["removed_from_amazon_album_files"], ["d_001.jpg"])
 
+    def test_sync_state_corruption_fails_fast_for_amazon_export_and_cloud_stage(self):
+        amz_state = self.base / "corrupt_amz_state.json"
+        amz_export = self.base / "corrupt_amz_export"
+        amz_delta = self.base / "corrupt_amz_delta"
+
+        amz_state.write_text("{corrupt", encoding="utf-8")
+        with self.assertRaises(json.JSONDecodeError):
+            export_amazon_photos_bundle(
+                album_dir=self.album,
+                export_dir=amz_export,
+                delta_dir=amz_delta,
+                sync_state_path=amz_state,
+            )
+        self.assertEqual(amz_state.read_text(encoding="utf-8"), "{corrupt")
+        self.assertFalse(amz_export.exists())
+
+        amz_state.write_text("[]", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            export_amazon_photos_bundle(
+                album_dir=self.album,
+                export_dir=amz_export,
+                delta_dir=amz_delta,
+                sync_state_path=amz_state,
+            )
+
+        amz_state.unlink()
+        amz_state.mkdir()
+        with self.assertRaises(IsADirectoryError):
+            export_amazon_photos_bundle(
+                album_dir=self.album,
+                export_dir=amz_export,
+                delta_dir=amz_delta,
+                sync_state_path=amz_state,
+            )
+
+        cloud_state = self.base / "corrupt_cloud_state.json"
+        cloud_stage = self.base / "corrupt_cloud_stage"
+        cloud_stage.mkdir()
+        sentinel = cloud_stage / "keep.txt"
+        sentinel.write_text("preserved", encoding="utf-8")
+
+        cloud_state.write_text("{corrupt", encoding="utf-8")
+        with self.assertRaises(json.JSONDecodeError):
+            stage_cloud_bundle(
+                album_dir=self.album,
+                stage_dir=cloud_stage,
+                sync_state_path=cloud_state,
+            )
+        self.assertEqual(cloud_state.read_text(encoding="utf-8"), "{corrupt")
+        self.assertTrue(sentinel.is_file())
+
+        cloud_state.write_text("[]", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            stage_cloud_bundle(
+                album_dir=self.album,
+                stage_dir=cloud_stage,
+                sync_state_path=cloud_state,
+            )
+
+        cloud_state.unlink()
+        cloud_state.mkdir()
+        with self.assertRaises(IsADirectoryError):
+            stage_cloud_bundle(
+                album_dir=self.album,
+                stage_dir=cloud_stage,
+                sync_state_path=cloud_state,
+            )
+
     def test_refresh_standalone_upgrades_originals_and_stages_cloud(self):
         usb_orig = self.base / "usb_originals"
         usb_orig.mkdir()

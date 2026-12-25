@@ -226,12 +226,12 @@ def export_amazon_photos_bundle(
     hidden_ids = load_hidden_ids(album_dir)
     slides = select_deduplicated_slides(manifest, hidden_ids=hidden_ids, channel=channel)
 
-    prev_state: Dict[str, Any] = {}
-    if sync_state_path.is_file():
-        try:
-            prev_state = json.loads(sync_state_path.read_text(encoding="utf-8"))
-        except Exception:
-            prev_state = {}
+    try:
+        prev_state = json.loads(sync_state_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        prev_state = {}
+    if not isinstance(prev_state, dict):
+        raise ValueError(f"Expected JSON object in Amazon Photos sync state: {sync_state_path}")
 
     prev_exported: Dict[str, Dict[str, Any]] = prev_state.get("exported_files") or {}
     last_synced: Dict[str, str] = dict(prev_state.get("amazon_synced_sha256") or {})

@@ -122,12 +122,12 @@ def stage_cloud_bundle(
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Curated manifest not found at {manifest_path}")
 
-    prev_state: Dict[str, Any] = {}
-    if sync_state_path.is_file():
-        try:
-            prev_state = json.loads(sync_state_path.read_text(encoding="utf-8"))
-        except Exception:
-            prev_state = {}
+    try:
+        prev_state = json.loads(sync_state_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        prev_state = {}
+    if not isinstance(prev_state, dict):
+        raise ValueError(f"Expected JSON object in cloud sync state: {sync_state_path}")
 
     r2_synced: Dict[str, str] = dict(prev_state.get("r2_synced_sha256") or {})
 

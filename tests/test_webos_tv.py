@@ -163,6 +163,45 @@ class TestWebOSTVDeploy(unittest.TestCase):
                 out = send_telnet_cmd("127.0.0.1", "echo hi", timeout_sec=2.0)
                 self.assertIn("EF_DEPLOY__DONE", out)
 
+    def test_export_tv_bundle_fails_fast_on_corrupted_or_unreadable_sync_state(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            album_dir = root / "album"
+            (album_dir / "photos").mkdir(parents=True)
+            Image.new("RGB", (1600, 1066), (80, 110, 140)).save(
+                album_dir / "photos" / "p_one.jpg", format="JPEG", quality=90
+            )
+            manifest = {
+                "slides": [
+                    {
+                        "id": "p_one",
+                        "kind": "single",
+                        "src": "/photos/p_one.jpg",
+                        "rel_path": "photos/p_one.jpg",
+                        "in_default_frame": True,
+                    }
+                ]
+            }
+            (album_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            stage_dir = root / "stage"
+            stage_dir.mkdir()
+            state_path = stage_dir / "tv_sync_state.json"
+
+            state_path.write_text("{corrupt-json", encoding="utf-8")
+            with self.assertRaises(json.JSONDecodeError):
+                export_tv_bundle(album_dir=album_dir, stage_dir=stage_dir)
+            self.assertEqual(state_path.read_text(encoding="utf-8"), "{corrupt-json")
+
+            state_path.write_text("[]", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                export_tv_bundle(album_dir=album_dir, stage_dir=stage_dir)
+
+            state_path.unlink()
+            state_path.mkdir()
+            with self.assertRaises(IsADirectoryError):
+                export_tv_bundle(album_dir=album_dir, stage_dir=stage_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

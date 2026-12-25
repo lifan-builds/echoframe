@@ -1003,6 +1003,89 @@ class CurationTests(unittest.TestCase):
             {"unsafe.jpg": "safety_gate", "lowres.jpg": "quality_low_res", "dup.jpg": "burst_duplicate"},
         )
 
+    def test_parse_json_object_normalizes_fences_without_duplicate_parse(self):
+        from echoframe import gateway_client
+
+        self.assertEqual(parse_json_object('{"ok": true}'), {"ok": True})
+        self.assertEqual(parse_json_object('Here is the JSON: {"ok": true} thanks'), {"ok": True})
+        self.assertEqual(parse_json_object([{"type": "text", "text": '```JSON\n{"ok": 1}\n```'}]), {"ok": 1})
+        with self.assertRaises(ValueError):
+            parse_json_object("[1, 2, 3]")
+        with self.assertRaises(ValueError):
+            parse_json_object('"not-an-object"')
+
+        with patch.object(gateway_client.json, "loads", wraps=json.loads) as loads_spy:
+            out = parse_json_object('```json\n{"ambient_safe": true}\n```')
+        self.assertEqual(out, {"ambient_safe": True})
+        self.assertEqual(loads_spy.call_count, 1)
+
+    def test_post_json_never_retries_decode_or_local_errors_but_retries_transport(self):
+        import http.client
+        from urllib.error import URLError
+
+        class _RawResp:
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return self._body
+
+        client = LocalGateway(base_url="https://api.openai.com/v1", token="sk-test")
+
+        # Failed JSON decode after a billed 200 POST must never retry
+        with patch("urllib.request.urlopen", return_value=_RawResp(b"{not-json")) as open_mock, patch(
+            "echoframe.gateway_client.time.sleep"
+        ) as sleep_mock:
+            with self.assertRaises(json.JSONDecodeError):
+                client.post_json("/chat/completions", {"model": "gpt-5-mini"}, retries=3)
+        self.assertEqual(open_mock.call_count, 1)
+        sleep_mock.assert_not_called()
+
+        # Invalid UTF-8 after a billed 200 POST must never retry
+        with patch("urllib.request.urlopen", return_value=_RawResp(b"\xff\xfe")) as open_mock, patch(
+            "echoframe.gateway_client.time.sleep"
+        ) as sleep_mock:
+            with self.assertRaises(UnicodeDecodeError):
+                client.post_json("/chat/completions", {"model": "gpt-5-mini"}, retries=3)
+        self.assertEqual(open_mock.call_count, 1)
+        sleep_mock.assert_not_called()
+
+        # Local non-transport exception must never retry
+        with patch("urllib.request.urlopen", side_effect=ValueError("bad request setup")) as open_mock, patch(
+            "echoframe.gateway_client.time.sleep"
+        ) as sleep_mock:
+            with self.assertRaises(ValueError):
+                client.post_json("/chat/completions", {"model": "gpt-5-mini"}, retries=3)
+        self.assertEqual(open_mock.call_count, 1)
+        sleep_mock.assert_not_called()
+
+        # Transient transport errors (URLError, HTTPException, TimeoutError) still retry
+        for err in (URLError("dns reset"), http.client.RemoteDisconnected("closed"), TimeoutError("timed out")):
+            with self.subTest(err=type(err).__name__):
+                with patch(
+                    "urllib.request.urlopen", side_effect=[err, _RawResp(b'{"ok": true}')]
+                ) as open_mock, patch("echoframe.gateway_client.time.sleep") as sleep_mock:
+                    out = client.post_json("/chat/completions", {"model": "gpt-5-mini"}, retries=3)
+                self.assertEqual(out, {"ok": True})
+                self.assertEqual(open_mock.call_count, 2)
+                self.assertEqual(sleep_mock.call_count, 1)
+
+        # Retryable HTTP 429 still retries and succeeds on next attempt
+        http_429 = HTTPError("https://api.openai.com/v1/chat/completions", 429, "Too Many Requests", {}, io.BytesIO(b"rate limit"))
+        with patch(
+            "urllib.request.urlopen", side_effect=[http_429, _RawResp(b'{"ok": true}')]
+        ) as open_mock, patch("echoframe.gateway_client.time.sleep") as sleep_mock:
+            out = client.post_json("/chat/completions", {"model": "gpt-5-mini"}, retries=3)
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(open_mock.call_count, 2)
+        self.assertEqual(sleep_mock.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

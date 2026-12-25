@@ -367,13 +367,13 @@ def export_tv_bundle(
         d.mkdir(parents=True, exist_ok=True)
 
     sync_state_path = stage_dir / "tv_sync_state.json"
-    prev_state: Dict[str, Any] = {}
-    if sync_state_path.is_file():
-        try:
-            prev_state = json.loads(sync_state_path.read_text(encoding="utf-8"))
-        except Exception:
-            prev_state = {}
-    prev_hashes: Dict[str, str] = prev_state.get("source_sig", {}) if isinstance(prev_state, dict) else {}
+    try:
+        prev_state = json.loads(sync_state_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        prev_state = {}
+    if not isinstance(prev_state, dict):
+        raise ValueError(f"Expected JSON object in TV sync state: {sync_state_path}")
+    prev_hashes: Dict[str, str] = prev_state.get("source_sig") or {}
 
     selected_slides: List[Dict[str, Any]] = []
     seen_ids: Set[str] = set()
