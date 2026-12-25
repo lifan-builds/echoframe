@@ -136,7 +136,8 @@ uv run python -m echoframe.deploy_webos_tv --tv-ip <TV_IP>
 
 | Path | Description |
 | :--- | :--- |
-| `echoframe/cli.py` | `echoframe` console entrypoint: `demo`, `ad-check`, `curate`, `export`, `update` |
+| `echoframe/cli.py` | `echoframe` console entrypoint: `demo`, `ad-check`, `curate`, `export`, `update`, `report-issue` |
+| `echoframe/report_issue.py` | Local sanitized GitHub Issue draft builder, URL-capped pre-filled issue link, and opt-in `gh issue create` submitter |
 | `echoframe/demo.py` | Zero-hardware, zero-API-key synthetic mini photo library, real curation/diptych pipeline run, and interactive `contact_sheet.html` preview |
 | `echoframe/extract_iphone_album.py` | AI Vision safety/aesthetic pass, temporal & `dHash` deduplication, `focal_xy` `1920×1200` portrait diptych renderer, and `text-embedding-3-large` indexer |
 | `echoframe/export_amazon_photos.py` | Lossless EXIF `DateTimeOriginal` injector, solo-portrait `16:10` gallery matter, and SHA-256 incremental delta exporter |
@@ -146,6 +147,21 @@ uv run python -m echoframe.deploy_webos_tv --tv-ip <TV_IP>
 | `echoframe/stage_cloud_bundle.py` + `cloudflare/worker.js` | Private 256-bit token-gated Cloudflare Worker + `float16` edge vector search + Private R2 sync |
 | `echoframe/instant_share.py` + `whisperlink_info.py` | Account-free Echo Show Gen 1 Silk Instant Share J-PAKE launcher (`NIST-3072`) & read-only WhisperLink discovery |
 | `swift/USBCameraBridge.swift` | Read-only macOS `ImageCaptureCore` iPhone USB catalog, `640px` thumbnail, and `2048px` master downloader |
+
+## Reporting Issues
+
+Generate a local, sanitized GitHub Issue draft and pre-filled issue URL (zero cloud phone-home; secrets, PII, `profile.json` fields, device serials, private/TV IPs, MACs, and raw user home paths are hard-rejected rather than silently stripped):
+
+```bash
+echoframe report-issue \
+  --category bug \
+  --title "Short single-line summary" \
+  --description "Steps to reproduce and observed vs. expected behavior." \
+  --include-diagnostics \
+  --json
+```
+
+By default, `echoframe report-issue` stays 100% offline and returns a pre-filled `githubIssueUrl` (with full markdown fallback if the URL exceeds ~6000 chars). Pass `--confirm` to submit directly via `gh issue create` when `gh` is authenticated (falling back to `githubIssueUrl` otherwise).
 
 ## Updates
 

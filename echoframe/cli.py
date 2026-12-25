@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. EchoFrame; Section 7 attribution terms in ATTRIBUTION.md.
-"""EchoFrame command line: `echoframe demo | ad-check | curate | export | update`.
+"""EchoFrame command line: `echoframe demo | ad-check | curate | export | update | report-issue`.
 
 `data/` and `private/` are read from and written to the current directory.
 """
@@ -99,6 +99,12 @@ def update(argv: List[str]) -> int:
     return 0 if report["ok"] else 1
 
 
+def report_issue(argv: List[str]) -> int:
+    from echoframe.report_issue import main
+
+    return main(argv, prog="echoframe report-issue")
+
+
 def _background_update_check() -> None:
     from echoframe.update import get_update_status, maybe_trigger_auto_update
 
@@ -147,6 +153,7 @@ COMMANDS = {
     "curate": (curate, "AI-curate a photo folder or USB iPhone into 16:10 slides (OpenAI or $0 Colab GPU)"),
     "export": (export, "Export curated slides as an Amazon Photos upload bundle for Echo Show"),
     "update": (update, "Check for updates or upgrade EchoFrame to the latest release"),
+    "report-issue": (report_issue, "Draft a sanitized GitHub Issue URL or opt-in submit via `gh`"),
 }
 
 
@@ -155,7 +162,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         prog="echoframe",
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="\n".join(f"  {name:<9} {help_}" for name, (_, help_) in COMMANDS.items()),
+        epilog="\n".join(f"  {name:<13} {help_}" for name, (_, help_) in COMMANDS.items()),
     )
     p.add_argument(
         "--version",
@@ -167,7 +174,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = p.parse_args(argv)
 
     suppress_bg_check = (
-        args.command in ("update", "demo")
+        args.command in ("update", "demo", "report-issue")
         or "-h" in args.args
         or "--help" in args.args
     )

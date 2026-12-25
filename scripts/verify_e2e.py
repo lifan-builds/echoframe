@@ -162,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"Missing attribution/license in --version output: {ver!r}")
 
         help_out = _run([ef_bin, "--help"], env=env, stdout_path=evidence / "help.txt").stdout
-        for sub in ("demo", "ad-check", "curate", "export", "update"):
+        for sub in ("demo", "ad-check", "curate", "export", "update", "report-issue"):
             if sub not in help_out:
                 raise SystemExit(f"Missing subcommand {sub!r} in --help output")
             _run([ef_bin, sub, "--help"], env=env)

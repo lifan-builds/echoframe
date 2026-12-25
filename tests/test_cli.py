@@ -100,6 +100,9 @@ class AdCheckTests(unittest.TestCase):
         with mock.patch("echoframe.demo.main", return_value=0) as demo_main:
             self.assertEqual(cli.main(["demo", "--out-dir", "preview"]), 0)
         demo_main.assert_called_once_with(["--out-dir", "preview"], prog="echoframe demo")
+        with mock.patch("echoframe.report_issue.main", return_value=0) as report_main:
+            self.assertEqual(cli.main(["report-issue", "--help"]), 0)
+        report_main.assert_called_once_with(["--help"], prog="echoframe report-issue")
 
     def test_cli_demo_never_spawns_update_check_even_in_tty(self):
         class _FakeTTY(io.StringIO):
