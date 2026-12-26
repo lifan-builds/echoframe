@@ -3,8 +3,8 @@
 /* Offline-capable Service Worker for Ambient Photo Frame (tablets, TVs, browsers & modern Silk). */
 'use strict';
 
-var SHELL_CACHE = 'ambient-shell-v1';
-var MEDIA_CACHE = 'ambient-media-v1';
+var SHELL_CACHE = 'ambient-shell-v2';
+var MEDIA_CACHE = 'ambient-media-v2';
 
 var SHELL_ASSETS = [
   '/',
@@ -21,192 +21,115 @@ var SHELL_ASSETS = [
   '/fonts/Manrope-Variable.ttf'
 ];
 
+var MAX_MEDIA = 96;
+var MAX_BYTES = 64 * 1024 * 1024;
+var writes = Promise.resolve();
+
 self.addEventListener('install', function (event) {
   self.skipWaiting();
-  event.waitUntil(
-    caches.open(SHELL_CACHE).then(function (cache) {
-      /* Pre-cache shell opportunistically; ignore individual failures if unauthenticated */
-      return Promise.all(
-        SHELL_ASSETS.map(function (url) {
-          return fetch(url, { credentials: 'same-origin' })
-            .then(function (resp) {
-              if (resp && resp.status === 200) {
-                return cache.put(url, resp);
-              }
-            })
-            .catch(function () {});
-        })
-      );
-    })
-  );
+  event.waitUntil(caches.open(SHELL_CACHE).then(function (cache) {
+    return cache.addAll(SHELL_ASSETS);
+  }));
 });
 
 self.addEventListener('activate', function (event) {
-  event.waitUntil(
-    caches.keys().then(function (keys) {
-      return Promise.all(
-        keys.map(function (k) {
-          if (k !== SHELL_CACHE && k !== MEDIA_CACHE) {
-            return caches.delete(k);
-          }
-        })
-      );
-    }).then(function () {
-      return self.clients.claim();
-    })
-  );
+  event.waitUntil(Promise.all([
+    caches.delete('ambient-shell-v1'),
+    caches.delete('ambient-media-v1'),
+    self.clients.claim()
+  ]));
 });
 
-function canonicalApiKey(urlObj) {
-  if (urlObj.pathname === '/api/state') {
-    return urlObj.origin + '/api/state';
+function isMedia(url) {
+  return url.origin === self.location.origin && /^\/(photos|diptychs|slides)\//.test(url.pathname);
+}
+
+// Reconstruct FIFO order once per worker start. Serialize updates across
+// preloads and normal fetches, measuring even bodies without Content-Length.
+var sizes;
+var used = 0;
+
+async function putMedia(cache, path, response) {
+  if (!sizes) {
+    sizes = new Map();
+    var keys = await cache.keys();
+    for (var key of keys) {
+      var entry = await cache.match(key);
+      var size = Number(entry.headers.get('X-Frame-Bytes'));
+      sizes.set(new URL(key.url).pathname, size);
+      used += size;
+    }
   }
-  return urlObj.href;
+  if (sizes.has(path)) return;
+  var bytes = await response.blob();
+  if (bytes.size > MAX_BYTES) return;
+  while (sizes.size >= MAX_MEDIA || used + bytes.size > MAX_BYTES) {
+    var oldest = sizes.keys().next().value;
+    await cache.delete(oldest);
+    used -= sizes.get(oldest);
+    sizes.delete(oldest);
+  }
+  var headers = new Headers(response.headers);
+  headers.set('X-Frame-Bytes', String(bytes.size));
+  headers.delete('Content-Encoding');
+  headers.delete('Content-Length');
+  await cache.put(path, new Response(bytes, { headers: headers }));
+  sizes.set(path, bytes.size);
+  used += bytes.size;
+}
+
+async function media(request) {
+  var path = new URL(request.url).pathname;
+  var cache = await caches.open(MEDIA_CACHE);
+  var hit = await cache.match(path);
+  if (hit) return hit;
+  var response = await fetch(request);
+  if (response.status === 200) {
+    var copy = response.clone();
+    writes = writes.then(function () { return putMedia(cache, path, copy); })
+      .catch(function (err) {
+        if (err.name !== 'QuotaExceededError') throw err;
+        console.warn('[echoframe] Browser storage full:', err);
+      });
+    await writes;
+  }
+  return response;
+}
+
+async function networkFirst(request, key) {
+  var cache = await caches.open(SHELL_CACHE);
+  var response;
+  try {
+    response = await fetch(request);
+  } catch (err) {
+    if (!(err instanceof TypeError)) throw err;
+    var cached = await cache.match(key);
+    if (cached) return cached;
+    throw err;
+  }
+  if (response.status === 200) await cache.put(key, response.clone());
+  return response;
 }
 
 self.addEventListener('fetch', function (event) {
-  var req = event.request;
-  if (req.method !== 'GET') {
-    return;
+  var request = event.request;
+  var url = new URL(request.url);
+  if (request.method !== 'GET' || url.origin !== self.location.origin || url.searchParams.has('key')) return;
+  if (isMedia(url)) {
+    event.respondWith(media(request));
+  } else if (SHELL_ASSETS.indexOf(url.pathname) !== -1 || url.pathname === '/api/album' || url.pathname === '/api/state') {
+    event.respondWith(networkFirst(request, url.pathname));
   }
-  var url = new URL(req.url);
-  if (url.origin !== self.location.origin) {
-    return;
-  }
-  /* Never intercept key-bootstrap URLs so auth cookie redirect always executes on server */
-  if (url.searchParams.has('key')) {
-    return;
-  }
-
-  /* 1. Curated slide JPEGs: Cache-first for zero-bandwidth continuous rotation */
-  if (url.pathname.indexOf('/photos/') === 0 || url.pathname.indexOf('/diptychs/') === 0) {
-    event.respondWith(
-      caches.open(MEDIA_CACHE).then(function (cache) {
-        return cache.match(url.pathname).then(function (hit) {
-          if (hit) {
-            return hit;
-          }
-          return fetch(req).then(function (resp) {
-            if (resp && resp.status === 200) {
-              cache.put(url.pathname, resp.clone());
-            }
-            return resp;
-          });
-        });
-      })
-    );
-    return;
-  }
-
-  /* 2. JSON state/album endpoints: Network-first with offline cache fallback */
-  if (url.pathname.indexOf('/api/') === 0) {
-    if (url.pathname === '/api/ping') {
-      return;
-    }
-    var cacheKey = canonicalApiKey(url);
-    event.respondWith(
-      fetch(req)
-        .then(function (resp) {
-          if (resp && resp.status === 200) {
-            var copy = resp.clone();
-            caches.open(MEDIA_CACHE).then(function (cache) {
-              cache.put(cacheKey, copy);
-            });
-          }
-          return resp;
-        })
-        .catch(function () {
-          return caches.open(MEDIA_CACHE).then(function (cache) {
-            return cache.match(cacheKey).then(function (hit) {
-              if (hit) {
-                return hit;
-              }
-              return new Response(JSON.stringify({ error: 'offline' }), {
-                status: 503,
-                headers: { 'Content-Type': 'application/json' }
-              });
-            });
-          });
-        })
-    );
-    return;
-  }
-
-  /* 3. App shell routes & static assets (HTML, JS, CSS, fonts, silence.wav) */
-  var shellLookup = (url.pathname === '/' || url.pathname === '/gallery' || url.pathname === '/remote')
-    ? url.pathname
-    : req;
-
-  event.respondWith(
-    fetch(req)
-      .then(function (resp) {
-        if (resp && resp.status === 200) {
-          var clone = resp.clone();
-          caches.open(SHELL_CACHE).then(function (cache) {
-            cache.put(shellLookup, clone);
-          });
-        }
-        return resp;
-      })
-      .catch(function () {
-        return caches.open(SHELL_CACHE).then(function (cache) {
-          return cache.match(shellLookup);
-        });
-      })
-  );
 });
 
-var precacheInFlight = false;
-
 self.addEventListener('message', function (event) {
-  var data = event.data || {};
-  if (data.type !== 'PRECACHE_SLIDES' || !Array.isArray(data.urls) || precacheInFlight) {
-    return;
-  }
-  precacheInFlight = true;
-  var urls = data.urls.slice(0, 260);
-  var cachedCount = 0;
-
-  event.waitUntil(
-    caches.open(MEDIA_CACHE).then(function (cache) {
-      var idx = 0;
-      function nextBatch() {
-        if (idx >= urls.length) {
-          precacheInFlight = false;
-          if (event.source && event.source.postMessage) {
-            event.source.postMessage({
-              type: 'PRECACHE_COMPLETE',
-              cached: cachedCount,
-              total: urls.length
-            });
-          }
-          return Promise.resolve();
-        }
-        var batch = urls.slice(idx, idx + 4);
-        idx += 4;
-        return Promise.all(
-          batch.map(function (rawUrl) {
-            var u = new URL(rawUrl, self.location.origin);
-            return cache.match(u.pathname).then(function (hit) {
-              if (hit) {
-                cachedCount += 1;
-                return;
-              }
-              return fetch(u.href, { credentials: 'same-origin' })
-                .then(function (resp) {
-                  if (resp && resp.status === 200) {
-                    cachedCount += 1;
-                    return cache.put(u.pathname, resp);
-                  }
-                })
-                .catch(function () {});
-            });
-          })
-        ).then(nextBatch);
-      }
-      return nextBatch();
-    }).catch(function () {
-      precacheInFlight = false;
-    })
-  );
+  var data = event.data;
+  if (!data || data.type !== 'PRECACHE_SLIDES' || !Array.isArray(data.urls)) return;
+  event.waitUntil(Promise.all(data.urls.slice(0, 4).map(function (src) {
+    var url = new URL(src, self.location.origin);
+    if (isMedia(url)) return media(new Request(url.href)).catch(function (err) {
+      if (!(err instanceof TypeError)) throw err;
+      console.warn('[echoframe] Neighbor unavailable:', err);
+    });
+  })));
 });

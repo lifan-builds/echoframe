@@ -779,9 +779,10 @@ def test_maybe_trigger_auto_update_spawn_cooldown_and_windows_flags(
         install_kind="uvx",
     )
     with (
-        mock.patch.object(update.os, "name", "nt"),
+        mock.patch.object(update, "os", wraps=os) as windows_os,
         mock.patch("echoframe.update.subprocess.Popen") as popen_mock,
     ):
+        windows_os.name = "nt"
         assert (
             update.maybe_trigger_auto_update(
                 newer_status,

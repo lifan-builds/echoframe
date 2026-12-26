@@ -5,12 +5,13 @@
 
 Uses `faster-mac-use` (`mode="extension"`, `🤖 Agent` Chrome tab group, zero focus/cursor theft)
 to upload any pending JPEGs in `data/export/amazon_photos_delta/` directly into the dedicated
-`Ambient Mix` album in Amazon Photos and record the `--mark-synced` checkpoint locally.
+`Ambient Mix` album in Amazon Photos. Verify membership before recording each batch.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,7 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -70,144 +71,173 @@ def eval_in_chrome_tab(fmu_bin: Path, url: str, js_expr: str, timeout: int = 45)
     return run_fmu_json(fmu_bin, {"mode": "extension", "code": code}, timeout=timeout).strip()
 
 
+class AlbumTab:
+    """Read the virtualized album grid in the same background tab as the uploader."""
+
+    def __init__(self, fmu: Path, url: str, title: str):
+        self.fmu = fmu
+        self.url = url
+        self.title = title
+        code = f'const tab = await cua.createBrowserTab("chrome", {json.dumps(url)}, {{reuseExisting: false}}); return JSON.stringify(tab.id);'
+        raw = run_fmu_json(fmu, {"mode": "extension", "code": code})
+        self.tab_id = json.loads(raw.splitlines()[-1])
+
+    def run(self, code: str) -> str:
+        source = f"const tab = await cua.getTab({json.dumps(self.tab_id)});\n" + code
+        return run_fmu_json(self.fmu, {"mode": "extension", "code": source}, timeout=75)
+
+    def evaluate(self, expr: str) -> Any:
+        raw = self.run(f"return await tab.evalValue({json.dumps(expr)});")
+        if not raw.strip():
+            raise RuntimeError("Amazon Photos returned no confirmation. Batch still pending.")
+        return json.loads(raw.splitlines()[-1])
+
+    def members(self) -> dict[str, str]:
+        # Amazon recycles thumbnail nodes while scrolling. Count distinct remote IDs,
+        # not DOM elements or filenames (replacements can share a filename).
+        url = f"{self.url}?echoframe_sync={time.time_ns()}"
+        self.run(f'await tab.goto({json.dumps(url)}).waitFor({{selector: ".album-head .album-count"}}, 20000);')
+        header = self.evaluate("""JSON.stringify({
+          url: location.origin + location.pathname,
+          title: document.querySelector(".album-head h1").innerText.trim(),
+          count: document.querySelector(".album-head .album-count").innerText
+        })""")
+        if header["title"] != self.title or header["url"].rstrip("/") != self.url:
+            raise RuntimeError(f"Could not confirm Amazon Photos destination {self.title!r}.")
+        expected = int(header["count"].split()[0].replace(",", ""))
+        items = {}
+        top = 0
+        while top is not None and len(items) < expected:
+            page = self.evaluate("""(async (top) => {
+              const items = new Map();
+              for (let i = 0; i < 16; i++) {
+                window.scrollTo(0, top);
+                await new Promise(resolve => setTimeout(resolve, 250));
+                for (const el of document.querySelectorAll('.thumbnail-selection-link button.selector')) {
+                  let fiber = el[Object.keys(el).find(k => k.startsWith('__reactFiber'))];
+                  while (fiber && !fiber.memoizedProps?.model) fiber = fiber.return;
+                  const model = fiber?.memoizedProps.model;
+                  if (model?._id && model._name) items.set(model._id, model._name);
+                }
+                if (window.scrollY + innerHeight >= document.scrollingElement.scrollHeight - 1) {
+                  top = null;
+                  break;
+                }
+                const next = window.scrollY + Math.floor(innerHeight * 0.75);
+                if (next <= top) throw new Error("Album grid stopped scrolling");
+                top = next;
+              }
+              return JSON.stringify({top, items: Array.from(items)});
+            })(""" + str(top) + ")")
+            items.update(page["items"])
+            top = page["top"]
+        if len(items) != expected:
+            raise RuntimeError(f"Incomplete Amazon album scan ({len(items)}/{expected} items).")
+        return items
+
+    def upload(self, files: list[str], timeout: int) -> None:
+        self.run(f'await tab.upload("input.uploader-file-selector", {json.dumps(files)});')
+        deadline = time.monotonic() + timeout
+        while not self.evaluate("""JSON.stringify(!!document.querySelector(
+            'button.uploader-status-completed-add-to-album:not(:disabled)'))"""):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Amazon upload did not finish. Batch still pending.")
+            time.sleep(2)
+        self.run('await tab.click({selector: "button.uploader-status-completed-add-to-album"})'
+                 '.waitFor({selector: "button.album-select .album-title"}, 15000);')
+        picked = self.evaluate("""((title) => {
+          const matches = Array.from(document.querySelectorAll("button.album-select"))
+            .filter(b => !b.disabled && b.querySelector(".album-title")?.textContent.trim() === title);
+          if (matches.length !== 1) return JSON.stringify(null);
+          matches[0].click();
+          return JSON.stringify(title);
+        })(""" + json.dumps(self.title) + ")")
+        if not picked or picked != self.title:
+            raise RuntimeError(f"Could not select exactly one album named {self.title!r}. Batch still pending.")
+
+
 def sync_delta_to_amazon_photos(
     album_dir: Path = DEFAULT_ALBUM_DIR,
     export_dir: Path = DEFAULT_EXPORT_DIR,
     delta_dir: Path = DEFAULT_DELTA_DIR,
     sync_state_path: Path = DEFAULT_SYNC_STATE,
     amazon_album_id: str = DEFAULT_AMAZON_ALBUM_ID,
-    album_title: str = "Ambient Mix",
+    album_title: str = DEFAULT_ALBUM_TITLE,
     fmu_bin: Optional[Path] = None,
     poll_timeout_sec: int = 420,
     batch_size: int = 80,
 ) -> Dict[str, Any]:
-    """Export current delta, upload pending JPEGs in batches into Amazon Photos `Ambient Mix`, and mark synced."""
-    summary = export_amazon_photos_bundle(
-        album_dir=album_dir,
-        export_dir=export_dir,
-        delta_dir=delta_dir,
-        sync_state_path=sync_state_path,
-        mark_synced=False,
-    )
+    """Only checkpoint files newly observed in the target album after selection."""
+    if batch_size <= 0 or not album_title.strip():
+        raise ValueError("Provide a positive batch size and a nonempty album title.")
+    summary = export_amazon_photos_bundle(album_dir, export_dir, delta_dir, sync_state_path)
+    state = json.loads(sync_state_path.read_text(encoding="utf-8"))
+    album_id = amazon_album_id or state.get("amazon_album_id")
+    if not album_id:
+        raise ValueError("Pass --amazon-album-id <ID> or set AMAZON_ALBUM_ID.")
+    url = f"https://www.amazon.com/photos/album/{album_id}"
+    tab = AlbumTab(resolve_fmu_bin(fmu_bin), url, album_title)
+    try:
+        members = tab.members()
+        exported = state["exported_files"]
+        synced = state["amazon_synced_sha256"]
+        if state.get("amazon_album_id", album_id) != album_id:
+            synced.clear()
+        state.update(amazon_album_id=album_id, amazon_album_url=url)
+        missing = sorted(exported.keys() - set(members.values()))
+        for name in missing:
+            synced.pop(name, None)
 
-    state_doc: Dict[str, Any] = {}
-    if sync_state_path.is_file():
-        state_doc = json.loads(sync_state_path.read_text(encoding="utf-8"))
-    amazon_album_id = amazon_album_id or state_doc.get("amazon_album_id") or DEFAULT_AMAZON_ALBUM_ID
-    if not amazon_album_id:
-        raise ValueError("Pass --amazon-album-id <ID> (from https://www.amazon.com/photos/album/<ID>) or set AMAZON_ALBUM_ID.")
+        def checkpoint() -> list[str]:
+            pending = [name for name, rec in exported.items() if synced.get(name) != rec["export_sha256"]]
+            state["pending_amazon_upload_files"] = pending
+            state["summary"]["pending_amazon_upload_count"] = len(pending)
+            write_json_atomic(sync_state_path, state)
+            return pending
 
-    pending_paths: List[Path] = sorted(p.resolve() for p in delta_dir.glob("*.jpg"))
-    if not pending_paths:
-        print("[amazon-sync] Already up to date (0 pending JPEGs).", flush=True)
-        return {"uploaded": 0, "album_id": amazon_album_id, "status": "up_to_date", "export_summary": summary}
+        pending = checkpoint()
+        for name in pending:
+            if not (delta_dir / name).exists():
+                shutil.copy2(export_dir / name, delta_dir / name)
+        uploaded = 0
+        for start in range(0, len(pending), batch_size):
+            chunk = pending[start:start + batch_size]
+            tab.upload([str((delta_dir / name).resolve()) for name in chunk], poll_timeout_sec)
+            deadline = time.monotonic() + poll_timeout_sec
+            while True:
+                time.sleep(2)
+                current = tab.members()
+                added = {current[key] for key in current.keys() - members.keys()}
+                absent = sorted(set(chunk) - added)
+                if not absent:
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Amazon album missing new slides: {', '.join(absent)}. Batch still pending.")
+            members = current
+            synced.update({name: exported[name]["export_sha256"] for name in chunk})
+            checkpoint()
+            for name in chunk:
+                (delta_dir / name).unlink()
+            uploaded += len(chunk)
+    finally:
+        tab.run("await tab.close();")
 
-    fmu = resolve_fmu_bin(fmu_bin)
-    album_url = f"https://www.amazon.com/photos/album/{amazon_album_id}"
-    total = len(pending_paths)
-    chunks = [pending_paths[i : i + max(1, batch_size)] for i in range(0, total, max(1, batch_size))]
-    print(f"[amazon-sync] Uploading {total} delta JPEGs in {len(chunks)} batch(es) to {album_url}...", flush=True)
-
-    check_js = """JSON.stringify({
-      status: Array.from(document.querySelectorAll('[role="status"]')).map(e => e.innerText.trim()).join(' | '),
-      ready: Array.from(document.querySelectorAll('button')).some(b => b.innerText.trim() === 'Add to album' && !b.disabled)
-    })"""
-    attach_code = f"""
-const tab = await cua.createBrowserTab("chrome", {json.dumps(album_url)}, {{"sessionName": "🤖 Agent", "reuseExisting": true}});
-await tab.click("Add to album");
-await tab.wait(1800);
-const picked = await tab.evaluate(`(() => {{
-  const title = {json.dumps(album_title)};
-  const btns = Array.from(document.querySelectorAll('button'));
-  const hit = btns.find(b => b.innerText && b.innerText.trim().startsWith(title) && b.offsetParent !== null && b.innerText.trim() !== title);
-  const fallback = btns.filter(b => b.innerText && b.innerText.trim().startsWith(title)).pop();
-  const chosen = hit || fallback;
-  if (chosen) {{ chosen.click(); return chosen.innerText.trim(); }}
-  return null;
-}})()`);
-await tab.wait(5000);
-return {{ picked }};
-"""
-
-    uploaded_so_far = 0
-    for b_idx, chunk in enumerate(chunks, start=1):
-        chunk_files = [str(p) for p in chunk]
-        print(f"  [amazon-sync] Batch {b_idx}/{len(chunks)} ({len(chunk_files)} JPEGs)...", flush=True)
-        if b_idx > 1:
-            run_fmu_json(
-                fmu,
-                {
-                    "mode": "extension",
-                    "code": (
-                        f'const tab = await cua.createBrowserTab("chrome", {json.dumps(album_url)}, '
-                        '{"sessionName": "🤖 Agent", "reuseExisting": true}); '
-                        "await tab.evaluate('location.reload()'); await tab.wait(3000); return 'reloaded';"
-                    ),
-                },
-                timeout=30,
-            )
-
-        open_and_upload = {
-            "mode": "extension",
-            "url": album_url,
-            "reuseExisting": True,
-            "steps": [
-                {"op": "wait", "ms": 2200},
-                {"op": "upload", "target": "input.uploader-file-selector", "files": chunk_files},
-                {"op": "wait", "ms": 2500},
-            ],
-        }
-        run_fmu_json(fmu, open_and_upload, timeout=75)
-
-        deadline = time.time() + poll_timeout_sec
-        completed = False
-        while time.time() < deadline:
-            out = eval_in_chrome_tab(fmu, album_url, check_js, timeout=30)
-            if '"ready":true' in out or '"ready": true' in out:
-                completed = True
-                break
-            time.sleep(4.0)
-
-        if not completed:
-            raise TimeoutError(f"Timed out after {poll_timeout_sec}s waiting for batch {b_idx}/{len(chunks)} upload completion.")
-
-        run_fmu_json(fmu, {"mode": "extension", "code": attach_code}, timeout=45)
-
-        # Checkpoint completed batch into sync_state_path so retries never re-upload finished batches
-        if sync_state_path.is_file():
-            cur_doc = json.loads(sync_state_path.read_text(encoding="utf-8"))
-            exp_map = cur_doc.get("exported_files") or {}
-            synced_map = cur_doc.setdefault("amazon_synced_sha256", {})
-            for p in chunk:
-                rec = exp_map.get(p.name)
-                if rec and rec.get("export_sha256"):
-                    synced_map[p.name] = rec["export_sha256"]
-                p.unlink(missing_ok=True)
-            write_json_atomic(sync_state_path, cur_doc)
-
-        uploaded_so_far += len(chunk_files)
-        print(f"  [amazon-sync] Attached {uploaded_so_far}/{total} JPEGs to '{album_title}'", flush=True)
-
-    final_summary = export_amazon_photos_bundle(
-        album_dir=album_dir,
-        export_dir=export_dir,
-        delta_dir=delta_dir,
-        sync_state_path=sync_state_path,
-        mark_synced=True,
-    )
-    if sync_state_path.is_file():
-        updated_doc = json.loads(sync_state_path.read_text(encoding="utf-8"))
-        updated_doc["amazon_album_id"] = amazon_album_id
-        updated_doc["amazon_album_url"] = album_url
-        write_json_atomic(sync_state_path, updated_doc)
-
-    print(f"[amazon-sync] Synced {total} slides into '{album_title}' ({album_url}).", flush=True)
+    counts = Counter(members.values())
+    lost = sorted(exported.keys() - counts.keys())
+    if lost:
+        for name in lost:
+            synced.pop(name, None)
+            shutil.copy2(export_dir / name, delta_dir / name)
+        checkpoint()
+        raise RuntimeError(f"Slides disappeared during sync: {', '.join(lost)}. Staged for retry.")
+    stale = sorted(name for name, count in counts.items() if name not in exported or count > 1)
+    if stale:
+        print(f"[amazon-sync] Review stale or duplicate album slides: {', '.join(stale)}", flush=True)
+    summary.update(state["summary"])
     return {
-        "uploaded": total,
-        "album_id": amazon_album_id,
-        "album_url": album_url,
-        "status": "synced",
-        "export_summary": final_summary,
+        "uploaded": uploaded, "album_id": album_id, "album_url": url,
+        "status": "review_stale" if stale else ("synced" if uploaded else "up_to_date"),
+        "missing_before_sync": missing, "stale_slides": stale, "export_summary": summary,
     }
 
 

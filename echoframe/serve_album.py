@@ -9,6 +9,7 @@ Zero required third-party dependencies (Python stdlib `ThreadingHTTPServer`, wit
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -20,6 +21,7 @@ import threading
 import urllib.error
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 import urllib.request
+import uuid
 
 try:
     import numpy as np
@@ -157,11 +159,12 @@ class AlbumServer(ThreadingHTTPServer):
         self.gateway_url = resolved_url
         self.api_key = resolved_key
         self.clients: dict[str, dict] = {}
-        self.lock = threading.Lock()
+        self.lock = threading.Condition()
+        self.session = uuid.uuid4().hex
+        self.commands: deque[dict] = deque(maxlen=512)
 
         self.revision = 1
         self.command_seq = 0
-        self.last_command: dict = {"seq": 0, "action": "none", "slide_id": None}
         self.active_channel = "smart_frame"
         self.active_query = ""
         self.search_slide_ids: list[str] = []
@@ -332,17 +335,14 @@ class AlbumServer(ThreadingHTTPServer):
             "resolution_tier": s.get("resolution_tier") or "full_2048",
         }
 
-    def build_state_payload(self) -> dict:
-        manifest = self._maybe_reload_curated()
+    def build_state_payload(self, after: int | None = None) -> dict:
         with self.lock:
-            active_ch = self.active_channel
-            active_q = self.active_query
-            rev = self.revision
-            cmd = dict(self.last_command)
-            interval = self.interval_sec
-            paused = self.paused
-            show_captions = self.show_captions
-            show_clock = self.show_clock
+            return self._snapshot(after)
+
+    def _snapshot(self, after: int | None) -> dict:
+        manifest = self._maybe_reload_curated()
+        active_ch = self.active_channel
+        active_q = self.active_query
 
         slides = [self._format_frame_slide(s) for s in self._slides_for_channel(active_ch)]
         if manifest is not None:
@@ -379,14 +379,16 @@ class AlbumServer(ThreadingHTTPServer):
         return {
             "demo": len(slides) == 0,
             "curated": manifest is not None,
-            "revision": rev,
-            "command": cmd,
+            "revision": self.revision,
+            "session": self.session,
+            "command_seq": self.command_seq,
+            "commands": [c for c in self.commands if after is not None and c["seq"] > after],
             "active_channel": active_ch,
             "active_query": active_q,
-            "interval_sec": interval,
-            "paused": paused,
-            "show_captions": show_captions,
-            "show_clock": show_clock,
+            "interval_sec": self.interval_sec,
+            "paused": self.paused,
+            "show_captions": self.show_captions,
+            "show_clock": self.show_clock,
             "hidden_count": len(self._hidden_ids),
             "channels": channels_out,
             "slides": slides,
@@ -567,8 +569,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Robots-Tag", "noindex, nofollow, noarchive, nosnippet, noimageindex")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # A reload or navigation cancels any outstanding long poll.
+            self.close_connection = True
 
     def send_json(self, value, status: int = 200) -> None:
         self.send(json.dumps(value).encode("utf-8"), mime="application/json; charset=utf-8", status=status)
@@ -605,6 +611,10 @@ class Handler(BaseHTTPRequestHandler):
                 "current_caption": caption or prev.get("current_caption", ""),
                 "last_seen": now_iso,
             }
+            if role == "display" and query_params.get("foreground") == ["1"]:
+                entry["last_foreground"] = now_iso
+            elif "last_foreground" in prev:
+                entry["last_foreground"] = prev["last_foreground"]
             self.server.clients[ip] = entry
 
     def do_GET(self) -> None:
@@ -626,6 +636,22 @@ class Handler(BaseHTTPRequestHandler):
                         "photos": [{"src": "/photos/" + quote(p.name, safe=""), "label": p.stem} for p in images],
                     }
                 )
+        elif path == "/api/changes":
+            try:
+                revision = int(params["revision"][0])
+                after = int(params["after"][0])
+            except (KeyError, ValueError):
+                self.send_json({"error": "Expected numeric revision and after"}, 400)
+                return
+            server = self.server
+            with server.lock:
+                if params.get("session") != [server.session]:
+                    payload = server._snapshot(0)
+                elif server.lock.wait_for(lambda: server.revision != revision, timeout=20):
+                    payload = server._snapshot(after)
+                else:
+                    payload = {"revision": revision}
+            self.send_json(payload)
         elif path == "/api/state":
             if params.get("role") == ["display"]:
                 self._record_heartbeat(params)
@@ -694,74 +720,59 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/control":
-            changed = False
+            server = self.server
+            updates = {}
             search_q = body.get("search_query")
             if isinstance(search_q, str) and search_q.strip():
-                res = self.server.semantic_search(search_q.strip(), top_k=40)
-                with self.server.lock:
-                    self.server.active_query = search_q.strip()[:120]
-                    self.server.search_slide_ids = [r["id"] for r in res["results"]]
-                    self.server.active_channel = "search"
-                    changed = True
+                res = server.semantic_search(search_q.strip(), top_k=40)
+                updates.update(active_query=search_q.strip()[:120], active_channel="search",
+                               search_slide_ids=[r["id"] for r in res["results"]])
 
             channel = body.get("channel")
             if isinstance(channel, str) and channel.strip():
-                with self.server.lock:
-                    self.server.active_channel = channel.strip()[:48]
-                    if self.server.active_channel != "search":
-                        self.server.active_query = ""
-                    changed = True
+                updates["active_channel"] = channel.strip()[:48]
+                if updates["active_channel"] != "search":
+                    updates["active_query"] = ""
 
             custom_ids = body.get("custom_slide_ids")
             if isinstance(custom_ids, list) and custom_ids:
-                label = str(body.get("label") or "Pinned selection")[:80]
-                with self.server.lock:
-                    self.server.search_slide_ids = [str(x) for x in custom_ids[:80]]
-                    self.server.active_query = label
-                    self.server.active_channel = "search"
-                    changed = True
+                updates.update(active_query=str(body.get("label") or "Pinned selection")[:80],
+                               active_channel="search", search_slide_ids=[str(x) for x in custom_ids[:80]])
 
             if "interval_sec" in body:
                 try:
                     iv = int(body["interval_sec"])
-                    if iv in ALLOWED_INTERVALS:
-                        with self.server.lock:
-                            self.server.interval_sec = iv
-                            changed = True
                 except (TypeError, ValueError):
-                    pass
+                    self.send_json({"error": "Invalid interval"}, 400)
+                    return
+                if iv in ALLOWED_INTERVALS:
+                    updates["interval_sec"] = iv
 
-            if isinstance(body.get("paused"), bool):
-                with self.server.lock:
-                    self.server.paused = body["paused"]
-                    changed = True
-
-            if isinstance(body.get("show_captions"), bool):
-                with self.server.lock:
-                    self.server.show_captions = body["show_captions"]
-                    changed = True
-
-            if isinstance(body.get("show_clock"), bool):
-                with self.server.lock:
-                    self.server.show_clock = body["show_clock"]
-                    changed = True
+            for field in ("paused", "show_captions", "show_clock"):
+                if isinstance(body.get(field), bool):
+                    updates[field] = body[field]
 
             action = body.get("action")
-            if action in ("next", "prev", "goto"):
-                with self.server.lock:
-                    self.server.command_seq += 1
-                    self.server.last_command = {
-                        "seq": self.server.command_seq,
+            has_command = action in ("next", "prev", "goto")
+            with server.lock:
+                if updates.get("active_channel", server.active_channel) != server.active_channel or (
+                    updates.get("active_query", server.active_query) != server.active_query
+                ):
+                    server.commands.clear()
+                for field, value in updates.items():
+                    setattr(server, field, value)
+                if has_command:
+                    server.command_seq += 1
+                    server.commands.append({
+                        "seq": server.command_seq,
                         "action": action,
-                        "slide_id": str(body.get("slide_id") or "")[:64] or None,
-                    }
-                    changed = True
-
-            if changed:
-                with self.server.lock:
-                    self.server.revision += 1
-
-            self.send_json({"ok": True, "state": self.server.build_state_payload()})
+                        "slide_id": str(body.get("slide_id") or "")[:256] or None,
+                    })
+                if updates or has_command:
+                    server.revision += 1
+                    server.lock.notify_all()
+                state = server._snapshot(None)
+            self.send_json({"ok": True, "state": state})
 
         elif path == "/api/hide":
             target_id = str(body.get("id") or "").strip()[:80]
@@ -776,6 +787,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.server._hidden_ids.discard(target_id)
                 self.server._save_hidden()
                 self.server.revision += 1
+                self.server.lock.notify_all()
             self.send_json(
                 {
                     "ok": True,

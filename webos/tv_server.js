@@ -45,12 +45,13 @@ function createEchoFrameApp(baseDir) {
   var manifestCache = null;
   var manifestMtime = 0;
   var recentClients = {};
+  var listeners = new Set();
 
   function defaultState() {
     return {
       revision: 1,
       command_seq: 0,
-      last_command: { seq: 0, action: 'none', slide_id: null },
+      commands: [],
       active_channel: 'smart_frame',
       active_query: '',
       search_slide_ids: [],
@@ -256,7 +257,8 @@ function createEchoFrameApp(baseDir) {
       demo: slides.length === 0,
       curated: Boolean(manifest),
       revision: frameState.revision || 1,
-      command: frameState.last_command || { seq: 0, action: 'none', slide_id: null },
+      command_seq: frameState.command_seq,
+      commands: [],
       active_channel: activeCh,
       active_query: activeQ,
       interval_sec: frameState.interval_sec || 15,
@@ -438,6 +440,29 @@ function createEchoFrameApp(baseDir) {
         return sendJson(res, 200, { ok: true });
       }
 
+      if (pathname === '/api/changes') {
+        if (query.role) recordHeartbeat(req, query);
+        var revision = Number(query.revision);
+        var after = Number(query.after);
+        var timer;
+        function cleanup() {
+          clearTimeout(timer);
+          listeners.delete(sendChanges);
+        }
+        function sendChanges() {
+          cleanup();
+          if (revision === frameState.revision) return sendJson(res, 200, { revision: revision });
+          var payload = buildStatePayload();
+          payload.commands = frameState.commands.filter(function (cmd) { return cmd.seq > after; });
+          sendJson(res, 200, payload);
+        }
+        if (revision !== frameState.revision) return sendChanges();
+        listeners.add(sendChanges);
+        res.on('close', cleanup);
+        timer = setTimeout(sendChanges, 20000);
+        return;
+      }
+
       if (pathname === '/api/state') {
         if (query.role) recordHeartbeat(req, query);
         return sendJson(res, 200, buildStatePayload());
@@ -539,6 +564,8 @@ function createEchoFrameApp(baseDir) {
         return readJsonBody(req, function (err, body) {
           if (err || !body) return sendJson(res, 400, { error: 'Invalid JSON' });
           var changed = false;
+          var oldChannel = frameState.active_channel;
+          var oldQuery = frameState.active_query;
 
           if (typeof body.search_query === 'string') {
             var sq = body.search_query.trim();
@@ -587,17 +614,20 @@ function createEchoFrameApp(baseDir) {
             changed = true;
           }
 
+          if (oldChannel !== frameState.active_channel || oldQuery !== frameState.active_query) frameState.commands = [];
           var action = typeof body.action === 'string' ? body.action.trim() : '';
           var slideId = typeof body.slide_id === 'string' ? body.slide_id.trim() : null;
           if (action === 'next' || action === 'prev' || action === 'goto') {
             frameState.command_seq = (frameState.command_seq || 0) + 1;
-            frameState.last_command = { seq: frameState.command_seq, action: action, slide_id: slideId };
+            frameState.commands.push({ seq: frameState.command_seq, action: action, slide_id: slideId });
+            if (frameState.commands.length > 512) frameState.commands.shift();
             changed = true;
           }
 
           if (changed) {
             frameState.revision = (frameState.revision || 1) + 1;
             saveState();
+            listeners.forEach(function (sendChanges) { sendChanges(); });
           }
           return sendJson(res, 200, { ok: true, state: buildStatePayload() });
         });
@@ -616,6 +646,7 @@ function createEchoFrameApp(baseDir) {
           frameState.hidden_ids = Object.keys(setMap).sort();
           frameState.revision = (frameState.revision || 1) + 1;
           saveState();
+          listeners.forEach(function (sendChanges) { sendChanges(); });
           return sendJson(res, 200, {
             ok: true,
             hidden_count: frameState.hidden_ids.length,

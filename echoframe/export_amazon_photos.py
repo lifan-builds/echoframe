@@ -356,6 +356,7 @@ def export_amazon_photos_bundle(
     free_tier_pct = round((total_bytes / float(AMAZON_PHOTOS_FREE_TIER_BYTES)) * 100.0, 2)
 
     state_doc = {
+        **{key: prev_state[key] for key in ("amazon_album_id", "amazon_album_url") if key in prev_state},
         "version": 1,
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "channel": channel,

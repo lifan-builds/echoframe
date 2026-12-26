@@ -510,6 +510,16 @@ assert.equal(ctrlJson.state.interval_sec, 30);
 assert.equal(ctrlJson.state.slides.length, 1);
 assert.equal(ctrlJson.state.slides[0].id, 'p_002');
 
+for (const action of ['next', 'prev', 'next']) {
+  const res = await worker.fetch(new Request('https://frame.example.com/api/control', {
+    method: 'POST', headers: { Cookie: cookiePair }, body: JSON.stringify({ action }),
+  }), env);
+  assert.equal(res.status, 200);
+}
+const changes = await worker.fetch(new Request('https://frame.example.com/api/changes?revision=2&after=1',
+  { headers: { Cookie: cookiePair } }), env);
+assert.deepEqual((await changes.json()).commands.map(c => c.action), ['prev', 'next']);
+
 // 7. Lexical search works with zero external API keys
 const resLex = await worker.fetch(
   new Request('https://frame.example.com/api/search?q=alpine+powder', { headers: { Cookie: cookiePair } }),

@@ -42,10 +42,6 @@ let cachedManifest = null;
 let cachedManifestAt = 0;
 let cachedEmbedMeta = null;
 let cachedEmbedF32 = null;
-let cachedState = null;
-let cachedStateAt = 0;
-let cachedHidden = null;
-let cachedHiddenAt = 0;
 const recentClients = new Map();
 const queryEmbedCache = new Map();
 
@@ -231,7 +227,7 @@ function defaultStateObj() {
   return {
     revision: 1,
     command_seq: 0,
-    last_command: { seq: 0, action: 'none', slide_id: null },
+    commands: [],
     active_channel: 'smart_frame',
     active_query: '',
     search_slide_ids: [],
@@ -256,69 +252,45 @@ async function loadManifest(bucket) {
 }
 
 async function loadHiddenSet(bucket) {
-  const now = Date.now();
-  if (cachedHidden && now - cachedHiddenAt < 10000) {
-    return cachedHidden;
-  }
-  if (!bucket) return new Set();
-  const obj = await bucket.get('state/hidden.json');
-  if (!obj) {
-    cachedHidden = new Set();
-    cachedHiddenAt = now;
-    return cachedHidden;
-  }
-  try {
-    const arr = await obj.json();
-    cachedHidden = new Set(Array.isArray(arr) ? arr.map(String) : []);
-  } catch {
-    cachedHidden = new Set();
-  }
-  cachedHiddenAt = now;
-  return cachedHidden;
+  const obj = bucket && await bucket.get('state/hidden.json');
+  return new Set(obj ? await obj.json() : []);
 }
 
 async function saveHiddenSet(bucket, hiddenSet) {
-  cachedHidden = new Set(hiddenSet);
-  cachedHiddenAt = Date.now();
-  if (bucket) {
-    await bucket.put('state/hidden.json', JSON.stringify([...hiddenSet].sort()), {
-      httpMetadata: { contentType: 'application/json' },
-    });
-  }
+  await bucket.put('state/hidden.json', JSON.stringify([...hiddenSet].sort()), {
+    httpMetadata: { contentType: 'application/json' },
+  });
 }
 
 async function loadFrameState(bucket) {
-  const now = Date.now();
-  if (cachedState && now - cachedStateAt < 5000) {
-    return cachedState;
-  }
-  if (!bucket) {
-    cachedState = cachedState || defaultStateObj();
-    return cachedState;
-  }
-  const obj = await bucket.get('state/frame_state.json');
-  if (!obj) {
-    cachedState = defaultStateObj();
-    cachedStateAt = now;
-    return cachedState;
-  }
-  try {
-    cachedState = { ...defaultStateObj(), ...(await obj.json()) };
-  } catch {
-    cachedState = defaultStateObj();
-  }
-  cachedStateAt = now;
-  return cachedState;
+  const obj = bucket && await bucket.get('state/frame_state.json');
+  return obj ? { ...defaultStateObj(), ...await obj.json(), etag: obj.etag } : defaultStateObj();
 }
 
-async function saveFrameState(bucket, nextState) {
-  cachedState = nextState;
-  cachedStateAt = Date.now();
-  if (bucket) {
-    await bucket.put('state/frame_state.json', JSON.stringify(nextState), {
-      httpMetadata: { contentType: 'application/json' },
-    });
+// Concurrent remotes can hit different isolates. Never overwrite a newer command.
+async function saveFrameState(bucket, { etag, ...state }) {
+  const saved = await bucket.put('state/frame_state.json', JSON.stringify(state), {
+    onlyIf: etag ? { etagMatches: etag } : { etagDoesNotMatch: '*' },
+    httpMetadata: { contentType: 'application/json' },
+  });
+  return saved !== null;
+}
+
+async function waitForChanges(bucket, url, signal) {
+  const revision = Number(url.searchParams.get('revision'));
+  const after = Number(url.searchParams.get('after'));
+  // R2 is shared across isolates. Only read the small control object while idle.
+  for (let i = 0; i < 20 && !signal.aborted; i++) {
+    const state = await loadFrameState(bucket);
+    if (state.revision !== revision) {
+      const [manifest, hidden] = await Promise.all([loadManifest(bucket), loadHiddenSet(bucket)]);
+      const payload = buildStatePayload(manifest, hidden, state);
+      payload.commands = state.commands.filter(cmd => cmd.seq > after);
+      return jsonResponse(payload);
+    }
+    await new Promise(resolve => setTimeout(resolve, 1000));
   }
+  return jsonResponse({ revision });
 }
 
 function isSlideHidden(slide, hiddenSet) {
@@ -401,7 +373,8 @@ function buildStatePayload(manifest, hiddenSet, frameState) {
     demo: slides.length === 0,
     curated: Boolean(manifest),
     revision: frameState.revision || 1,
-    command: frameState.last_command || { seq: 0, action: 'none', slide_id: null },
+    command_seq: frameState.command_seq,
+    commands: [],
     active_channel: activeCh,
     active_query: activeQ,
     interval_sec: frameState.interval_sec || 10,
@@ -667,6 +640,9 @@ export default {
     }
 
     if (request.method === 'GET') {
+      if (pathname === '/api/changes') {
+        return waitForChanges(env.ALBUM_BUCKET, url, request.signal);
+      }
       if (pathname === '/api/ping') {
         recordHeartbeat(request, url);
         return jsonResponse({ ok: true });
@@ -858,19 +834,24 @@ export default {
           changed = true;
         }
 
+        if (nextState.active_channel !== prevFrameState.active_channel ||
+            nextState.active_query !== prevFrameState.active_query) nextState.commands = [];
+
         if (body.action === 'next' || body.action === 'prev' || body.action === 'goto') {
           nextState.command_seq = (nextState.command_seq || 0) + 1;
-          nextState.last_command = {
+          nextState.commands = nextState.commands.concat({
             seq: nextState.command_seq,
             action: body.action,
-            slide_id: body.slide_id ? String(body.slide_id).slice(0, 64) : null,
-          };
+            slide_id: body.slide_id ? String(body.slide_id).slice(0, 256) : null,
+          }).slice(-512);
           changed = true;
         }
 
         if (changed) {
           nextState.revision = (nextState.revision || 1) + 1;
-          await saveFrameState(env.ALBUM_BUCKET, nextState);
+          if (!await saveFrameState(env.ALBUM_BUCKET, nextState)) {
+            return jsonResponse({ error: 'Frame changed, retry command' }, 409);
+          }
         }
         return jsonResponse({ ok: true, state: buildStatePayload(manifest, hiddenSet, nextState) });
       }
@@ -888,10 +869,10 @@ export default {
           updatedHidden.delete(targetId);
         }
         nextState.revision = (nextState.revision || 1) + 1;
-        await Promise.all([
-          saveHiddenSet(env.ALBUM_BUCKET, updatedHidden),
-          saveFrameState(env.ALBUM_BUCKET, nextState),
-        ]);
+        await saveHiddenSet(env.ALBUM_BUCKET, updatedHidden);
+        if (!await saveFrameState(env.ALBUM_BUCKET, nextState)) {
+          return jsonResponse({ error: 'Frame changed, retry hide' }, 409);
+        }
         return jsonResponse({
           ok: true,
           id: targetId,

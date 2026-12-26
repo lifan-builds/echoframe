@@ -38,24 +38,40 @@
     list.appendChild(row);
   }
 
-  async function sendControl(payload, toastMessage) {
+  let controls = Promise.resolve();
+
+  function sendControl(payload, toastMessage) {
+    controls = controls.then(() => postControl(payload, toastMessage));
+    return controls;
+  }
+
+  async function postControl(payload, toastMessage) {
+    if (typeof payload === 'function') payload = payload(state);
+    let data;
     try {
-      const resp = await fetch('/api/control', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = await resp.json();
-      if (data.state) {
-        state = data.state;
-        renderState();
+      let resp;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        resp = await fetch('/api/control', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (resp.status !== 409) break;
       }
-      if (toastMessage) showToast(toastMessage);
+      if (!resp.ok) {
+        showToast(`Command failed (HTTP ${resp.status}).`);
+        return;
+      }
+      data = await resp.json();
     } catch (err) {
-      renderConnectionError('Check Wi-Fi — retrying…');
-      showToast('Connection lost — check Wi-Fi.');
+      if (!(err instanceof TypeError || err instanceof SyntaxError)) throw err;
+      renderConnectionError(err.message);
+      showToast('Command unconfirmed. Check the display.');
+      return;
     }
+    state = data.state;
+    renderState();
+    if (toastMessage) showToast(toastMessage);
   }
 
   function formatAgo(iso) {
@@ -131,7 +147,7 @@
         apiGet('/api/state'),
         apiGet('/api/status'),
       ]);
-      state = nextState;
+      if (!state || state.session !== nextState.session || !(nextState.revision < state.revision)) state = nextState;
 
       const clients = statusData.clients || [];
       const displayClient = clients.find((c) => c.role === 'display' && c.current_slide) || clients[0];
@@ -181,7 +197,7 @@
   el('btn-next').onclick = () => sendControl({ action: 'next' }, 'Skipped to next slide');
   el('btn-pause').onclick = () => {
     if (!state) return;
-    sendControl({ paused: !state.paused }, !state.paused ? 'Paused slideshow' : 'Resumed slideshow');
+    sendControl(s => ({ paused: !s.paused }));
   };
 
   el('remote-search-form').onsubmit = (e) => {
@@ -200,12 +216,12 @@
 
   el('btn-captions').onclick = () => {
     if (!state) return;
-    sendControl({ show_captions: !state.show_captions });
+    sendControl(s => ({ show_captions: !s.show_captions }));
   };
 
   el('btn-clock').onclick = () => {
     if (!state) return;
-    sendControl({ show_clock: !state.show_clock });
+    sendControl(s => ({ show_clock: !s.show_clock }));
   };
 
   el('btn-hide-current').onclick = async () => {

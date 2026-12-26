@@ -19,6 +19,10 @@
   var showClock = true;
   var serverRevision = 0;
   var lastCommandSeq = 0;
+  var session = '';
+  var queue = [];
+  var playback = null;
+  var neighbors = Object.create(null);
   var slideTimer = null;
   var controlsTimer = null;
   var demoColors = ['#17343c', '#35293d', '#3a3222'];
@@ -27,67 +31,39 @@
   var OFFLINE_STATE_KEY = 'ambient_frame_state_v1';
   var isCloudOrigin = window.location.protocol === 'https:';
 
-  function saveOfflineState(stateObj) {
+  function store(key, value) {
     try {
-      if (window.localStorage && stateObj && stateObj.slides && stateObj.slides.length) {
-        window.localStorage.setItem(OFFLINE_STATE_KEY, JSON.stringify(stateObj));
-      }
-    } catch (e) {
-      if (window.console && console.warn) { console.warn('[echoframe] Failed saving offline state:', e); }
+      window.localStorage.setItem(key, JSON.stringify(value));
+    } catch (err) {
+      if (err.name !== 'SecurityError' && err.name !== 'QuotaExceededError') { throw err; }
+      console.warn('[echoframe] Storage unavailable:', err);
     }
   }
 
-  function loadOfflineState() {
+  function read(key) {
     try {
-      if (!window.localStorage) { return null; }
-      var raw = window.localStorage.getItem(OFFLINE_STATE_KEY);
-      return raw ? JSON.parse(raw) : null;
-    } catch (e) {
+      return JSON.parse(window.localStorage.getItem(key));
+    } catch (err) {
+      if (err.name !== 'SecurityError' && err.name !== 'SyntaxError') { throw err; }
+      console.warn('[echoframe] Cannot restore playback:', err);
       return null;
     }
   }
 
-  function warmServiceWorkerCache() {
-    try {
-      if (!navigator.serviceWorker || !slides.length) { return; }
-      var urls = [];
-      var i;
-      for (i = 0; i < slides.length; i++) {
-        if (slides[i] && slides[i].src) {
-          urls.push(slides[i].src);
-        }
-      }
-      if (!urls.length) { return; }
-      if (navigator.serviceWorker.controller) {
-        navigator.serviceWorker.controller.postMessage({ type: 'PRECACHE_SLIDES', urls: urls });
-      } else if (navigator.serviceWorker.ready && navigator.serviceWorker.ready.then) {
-        navigator.serviceWorker.ready.then(function (reg) {
-          if (reg && reg.active) {
-            reg.active.postMessage({ type: 'PRECACHE_SLIDES', urls: urls });
-          }
-        });
-      }
-    } catch (e) {
-      if (window.console && console.warn) { console.warn('[echoframe] Failed warming service worker cache:', e); }
-    }
-  }
-
   function registerOfflineWorker() {
-    try {
-      if (navigator.serviceWorker && navigator.serviceWorker.register) {
-        navigator.serviceWorker.register('/sw.js').then(function () {
-          if (started) { warmServiceWorkerCache(); }
-        })['catch'](function () {});
-      }
-    } catch (e) {
-      if (window.console && console.warn) { console.warn('[echoframe] Failed registering service worker:', e); }
+    if (navigator.serviceWorker) {
+      navigator.serviceWorker.register('/sw.js').then(function () {
+        return navigator.serviceWorker.ready;
+      }).then(function () {
+        if (started) { warmNeighbors(); }
+      }, function (err) { console.warn('[echoframe] Offline playback unavailable:', err); });
     }
   }
 
   function requestJson(method, path, bodyObj, callback) {
     var xhr = new XMLHttpRequest();
     xhr.open(method, path, true);
-    xhr.timeout = 7000;
+    xhr.timeout = path.indexOf('/api/changes?') === 0 ? 30000 : 7000;
     if (bodyObj) {
       xhr.setRequestHeader('Content-Type', 'application/json');
     }
@@ -96,11 +72,14 @@
         callback(new Error('HTTP ' + xhr.status));
         return;
       }
+      var data;
       try {
-        callback(null, JSON.parse(xhr.responseText));
+        data = JSON.parse(xhr.responseText);
       } catch (err) {
         callback(err);
+        return;
       }
+      callback(null, data);
     };
     xhr.onerror = xhr.ontimeout = function () {
       callback(new Error('Server unavailable'));
@@ -154,11 +133,89 @@
     plate.hidden = !titleText && !parts.length;
   }
 
-  function preloadNextSlide() {
-    if (slides.length < 2) { return; }
-    var nextIdx = (index + 1) % slides.length;
-    var pre = new Image();
-    pre.src = slides[nextIdx].src;
+  // Keep the curated order and consume each ID once. Manual jumps remove the
+  // visited ID too, so the timer won't immediately repeat a cast or rewind.
+  var QUEUE_KEY = 'ambient_frame_queue_v1';
+
+  function resetQueue() {
+    queue = slides.slice(index + 1).concat(slides.slice(0, index)).map(function (s) { return s.id; });
+  }
+
+  function consumeCurrent() {
+    if (!slides.length) { return; }
+    var id = slides[index].id;
+    var pos = queue.indexOf(id);
+    if (pos >= 0) { queue.splice(pos, 1); }
+    if (!queue.length) { resetQueue(); }
+  }
+
+  function remember() {
+    consumeCurrent();
+    playback = { channel: activeChannel, query: activeQuery, current: slides[index].id, remaining: queue,
+      ids: slides.map(function (s) { return s.id; }) };
+    store(QUEUE_KEY, playback);
+  }
+
+  function restoreQueue() {
+    var saved = playback || read(QUEUE_KEY);
+    if (!saved || saved.channel !== activeChannel || saved.query !== activeQuery) {
+      resetQueue();
+      return;
+    }
+    var available = Object.create(null);
+    slides.forEach(function (slide) { available[slide.id] = true; });
+    queue = saved.remaining.filter(function (id) { return available[id]; });
+    var known = Object.create(null);
+    saved.ids.forEach(function (id) { known[id] = true; });
+    slides.forEach(function (s) {
+      if (!known[s.id]) { queue.push(s.id); }
+    });
+    var restored = findSlideIndexById(saved.current);
+    index = restored >= 0 ? restored : Math.max(0, findSlideIndexById(queue[0]));
+  }
+
+  function advanceQueue() {
+    if (!slides.length) { move(1); return; }
+    index = findSlideIndexById(queue[0]);
+    renderCurrent();
+    scheduleAdvance();
+  }
+
+  function prepareNeighbor(src) {
+    var img = new Image();
+    var entry = { src: src, image: img };
+    img.onload = function () {
+      if (neighbors[src] !== entry) { return; }
+      var ratio = window.devicePixelRatio || 1;
+      var scale = Math.min(window.innerWidth * ratio / img.naturalWidth,
+        window.innerHeight * ratio / img.naturalHeight);
+      if (scale >= 1) { return; }
+      var canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+      canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+      entry.src = canvas.toDataURL('image/jpeg', 0.94);
+      entry.image = null;
+    };
+    img.src = src;
+    return entry;
+  }
+
+  function warmNeighbors() {
+    if (!slides.length) { neighbors = Object.create(null); return; }
+    var next = Object.create(null);
+    var urls = [slides[index].src];
+    var positions = [(index + count() - 1) % count(), (index + 1) % count(), findSlideIndexById(queue[0])];
+    positions.forEach(function (i) {
+      if (i < 0 || i === index) { return; }
+      var src = slides[i].src;
+      if (urls.indexOf(src) >= 0) { return; }
+      urls.push(src);
+      next[src] = neighbors[src] || prepareNeighbor(src);
+    });
+    neighbors = next;
+    var controller = navigator.serviceWorker && navigator.serviceWorker.controller;
+    if (controller) { controller.postMessage({ type: 'PRECACHE_SLIDES', urls: urls }); }
   }
 
   function swapToSlide(slide) {
@@ -183,7 +240,6 @@
       activeSlot = nextSlot;
       applyAmbientGlow(slide.accent_rgb);
       updateCaptionOverlay(slide);
-      preloadNextSlide();
     };
     if (incoming.getAttribute('data-loaded-src') === slide.src) {
       incoming.onload();
@@ -194,10 +250,11 @@
       incoming.onerror = null;
       el('connection').textContent = 'Photo unavailable offline — skipping';
       if (slides.length > 1 && started && !paused) {
-        setTimeout(function () { move(1); }, 1200);
+        clearTimeout(slideTimer);
+        slideTimer = setTimeout(advanceQueue, 1200);
       }
     };
-    incoming.src = slide.src;
+    incoming.src = neighbors[slide.src] ? neighbors[slide.src].src : slide.src;
   }
 
   /* Keep only the visible strip in memory, even for a large library. */
@@ -242,7 +299,9 @@
 
     if (slides.length) {
       el('demo').hidden = true;
+      remember();
       swapToSlide(slides[index]);
+      warmNeighbors();
     } else {
       el('photo-a').hidden = true;
       el('photo-b').hidden = true;
@@ -260,7 +319,7 @@
       slideTimer = null;
     }
     if (started && !paused) {
-      slideTimer = setTimeout(function () { move(1); }, intervalSec * 1000);
+      slideTimer = setTimeout(advanceQueue, intervalSec * 1000);
     }
     el('pause').title = paused ? 'Resume' : 'Pause';
     el('pause').setAttribute('aria-label', el('pause').title);
@@ -353,7 +412,6 @@
   }
 
   function applyServerState(state, isInitial) {
-    var currentSlideId = (slides[index] && slides[index].id) ? slides[index].id : null;
     var channelChanged = state.active_channel !== activeChannel || state.active_query !== activeQuery;
     var intervalChanged = state.interval_sec && state.interval_sec !== intervalSec;
     var pauseChanged = typeof state.paused === 'boolean' && state.paused !== paused;
@@ -364,72 +422,66 @@
     if (state.interval_sec) { intervalSec = state.interval_sec; }
     if (typeof state.show_captions === 'boolean') { showCaptions = state.show_captions; }
     if (typeof state.show_clock === 'boolean') { showClock = state.show_clock; }
-    if (!isInitial && pauseChanged) {
-      paused = state.paused;
-    }
+    if (pauseChanged) { paused = state.paused; }
 
-    slides = state.slides || [];
+    var seen = Object.create(null);
+    slides = state.slides.filter(function (slide) {
+      if (seen[slide.id]) { return false; }
+      seen[slide.id] = true;
+      return true;
+    });
     populateChannelSelect();
-
-    if (channelChanged || isInitial) {
-      index = 0;
-    } else if (currentSlideId) {
-      var preserved = findSlideIndexById(currentSlideId);
-      if (preserved >= 0) {
-        index = preserved;
-      } else if (index >= slides.length) {
-        index = 0;
-      }
-    }
-
-    if (state.command && state.command.seq && state.command.seq !== lastCommandSeq) {
-      lastCommandSeq = state.command.seq;
-      if (!isInitial) {
-        if (state.command.action === 'next') {
-          index = (index + 1) % count();
-        } else if (state.command.action === 'prev') {
-          index = (index - 1 + count()) % count();
-        } else if (state.command.action === 'goto' && state.command.slide_id) {
-          var targetIdx = findSlideIndexById(state.command.slide_id);
-          if (targetIdx >= 0) { index = targetIdx; }
+    index = 0;
+    restoreQueue();
+    if (session !== (state.session || '') || state.command_seq < lastCommandSeq) { lastCommandSeq = 0; }
+    session = state.session || '';
+    var moved = false;
+    if (!isInitial) {
+      state.commands.forEach(function (cmd) {
+        if (cmd.seq <= lastCommandSeq) { return; }
+        lastCommandSeq = cmd.seq;
+        if (cmd.action === 'goto') {
+          var target = findSlideIndexById(cmd.slide_id);
+          if (target < 0) { return; }
+          index = target;
+        } else {
+          index = (index + (cmd.action === 'next' ? 1 : -1) + count()) % count();
         }
-      }
+        moved = true;
+        consumeCurrent();
+      });
     }
-
-    serverRevision = state.revision || 1;
-    saveOfflineState(state);
+    lastCommandSeq = state.command_seq;
+    serverRevision = state.revision;
+    store(OFFLINE_STATE_KEY, state);
     renderCurrent();
-    if (started && (channelChanged || isInitial)) {
-      warmServiceWorkerCache();
-    }
-    if (intervalChanged || pauseChanged || channelChanged) {
-      scheduleAdvance();
-    }
+    if (intervalChanged || pauseChanged || channelChanged || moved) { scheduleAdvance(); }
+    if (started && moved) { pingServer(); }
   }
 
   function buildHeartbeatQuery() {
     var cur = slides[index];
     var sid = cur && cur.id ? encodeURIComponent(cur.id) : '';
     var cap = cur && (cur.display_caption || cur.label) ? encodeURIComponent(cur.display_caption || cur.label) : '';
-    return '?role=display&slide=' + sid + '&caption=' + cap;
+    return '?role=display&foreground=1&slide=' + sid + '&caption=' + cap;
   }
 
-  function pollState() {
-    requestJson('GET', '/api/state' + buildHeartbeatQuery(), null, function (err, state) {
-      if (err || !state) {
-        el('connection').textContent = slides.length
-          ? ('Offline cache active · ' + slides.length + ' slides')
-          : 'Reconnecting…';
+  // One outstanding conditional read. The server wakes it immediately on change.
+  function followChanges() {
+    var url = '/api/changes?revision=' + serverRevision + '&after=' + lastCommandSeq + '&session=' + session;
+    requestJson('GET', url, null, function (err, state) {
+      if (err) {
+        el('connection').textContent = 'Disconnected — retrying…';
+        setTimeout(followChanges, 1500);
         return;
       }
-      el('connection').textContent = isCloudOrigin ? 'Synced · always-on frame' : 'Synced over local Wi-Fi';
-      if (state.revision !== serverRevision) {
-        applyServerState(state, false);
-      }
+      if (state.slides) { applyServerState(state, false); }
+      followChanges();
     });
   }
 
   function pingServer() {
+    if (!started || document.visibilityState !== 'visible') { return; }
     requestJson('GET', '/api/ping' + buildHeartbeatQuery(), null, function (err) {
       if (err) {
         el('connection').textContent = slides.length
@@ -457,7 +509,6 @@
     setControlsVisible(false);
     renderCurrent();
     scheduleAdvance();
-    warmServiceWorkerCache();
     pingServer();
   }
 
@@ -476,10 +527,8 @@
     requestJson('POST', '/api/control', { show_captions: showCaptions }, function () {});
   };
   function changeSetting(payload) {
-    requestJson('POST', '/api/control', payload, function (err, resp) {
-      if (!err && resp && resp.state) {
-        applyServerState(resp.state, false);
-      } else {
+    requestJson('POST', '/api/control', payload, function (err) {
+      if (err) {
         el('channel-select').value = activeChannel;
         el('interval').value = intervalSec;
         el('connection').textContent = 'Could not update the frame. Check your connection.';
@@ -528,9 +577,10 @@
   };
 
   /* Initial load: try rich /api/state first, falling back to /api/photos for plain folders */
-  requestJson('GET', '/api/state?role=display', null, function (err, state) {
+  requestJson('GET', '/api/state', null, function (err, state) {
     if (!err && state) {
       applyServerState(state, true);
+      followChanges();
       el('intro').textContent = slides.length
         ? (slides.length + (slides.length === 1 ? ' slide' : ' slides') + ' · Every ' + intervalSec + ' seconds')
         : 'Three-slide demo. To show photos, start the server with --photos.';
@@ -542,9 +592,10 @@
     }
     requestJson('GET', '/api/photos', null, function (err2, data) {
       if (err2 || !data) {
-        var cachedState = loadOfflineState();
+        var cachedState = read(OFFLINE_STATE_KEY);
         if (cachedState && cachedState.slides && cachedState.slides.length) {
           applyServerState(cachedState, true);
+          followChanges();
           el('intro').textContent = slides.length + ' cached slides ready offline.';
           el('start').disabled = false;
           if (/(?:^|[?&])autostart=1(?:&|$)/.test(window.location.search)) {
@@ -556,6 +607,8 @@
         return;
       }
       slides = data.photos || [];
+      slides.forEach(function (s) { if (!s.id) { s.id = s.src; } });
+      restoreQueue();
       populateChannelSelect();
       el('intro').textContent = slides.length
         ? (slides.length + ' photos ready · changing every 10 seconds.')
@@ -569,8 +622,11 @@
   });
 
   registerOfflineWorker();
-  pingServer();
-  setInterval(pollState, 10000);
+  document.addEventListener('visibilitychange', pingServer);
+  window.addEventListener('resize', function () {
+    neighbors = Object.create(null);
+    warmNeighbors();
+  });
   setInterval(pingServer, 20000);
   setInterval(updateClock, 15000);
 }());

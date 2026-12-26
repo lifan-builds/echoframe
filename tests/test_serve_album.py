@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. EchoFrame; Section 7 attribution terms in ATTRIBUTION.md.
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -14,7 +15,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 import numpy as np
 
-from echoframe.serve_album import WEB, AlbumServer
+from echoframe.serve_album import WEB, AlbumServer, Handler
 
 
 class AlbumServerTests(unittest.TestCase):
@@ -50,6 +51,53 @@ class AlbumServerTests(unittest.TestCase):
             method="POST",
         )
         return self.opener.open(req, timeout=2)
+
+    def test_long_poll_wakes_and_replays_only_unseen_commands(self):
+        with self.get("/api/state") as response:
+            state = json.load(response)
+        changes = "/api/changes?session=" + state["session"] + "&revision=1&after="
+        with ThreadPoolExecutor() as pool:
+            waiting = pool.submit(self.get, changes + "0")
+            with self.post_json("/api/control", {"action": "next"}):
+                pass
+            with waiting.result(timeout=2) as response:
+                self.assertEqual(json.load(response)["commands"][0]["seq"], 1)
+        for action in ["next", "prev", "goto", "next"]:
+            with self.post_json("/api/control", {"action": action, "slide_id": "sample space.jpg"}):
+                pass
+        with self.get(changes + "1") as response:
+            replay = json.load(response)
+        self.assertEqual([cmd["action"] for cmd in replay["commands"]], ["next", "prev", "goto", "next"])
+        self.assertEqual([cmd["seq"] for cmd in replay["commands"]], [2, 3, 4, 5])
+        with self.get(changes + "5") as response:
+            self.assertEqual(json.load(response)["commands"], [])
+        with self.get("/api/changes?session=prior&revision=6&after=12") as response:
+            self.assertEqual(len(json.load(response)["commands"]), 5)
+
+    def test_closed_subscriber_ends_connection(self):
+        from unittest.mock import Mock
+
+        handler = Mock()
+        handler.wfile.write.side_effect = BrokenPipeError
+        Handler.send(handler, b"{}")
+        self.assertIs(handler.close_connection, True)
+        handler.wfile.write.side_effect = ValueError("internal error")
+        with self.assertRaisesRegex(ValueError, "internal error"):
+            Handler.send(handler, b"{}")
+
+    def test_heartbeat_distinguishes_foreground_from_generic_status(self):
+        with self.get("/api/state?role=display"):
+            pass
+        with self.get("/api/status") as response:
+            self.assertNotIn("last_foreground", json.load(response)["clients"][0])
+        with self.get("/api/ping?role=display&foreground=1"):
+            pass
+        with self.get("/api/status") as response:
+            foreground = json.load(response)["clients"][0]["last_foreground"]
+        with self.get("/api/ping?role=display"):
+            pass
+        with self.get("/api/status") as response:
+            self.assertEqual(json.load(response)["clients"][0]["last_foreground"], foreground)
 
     def test_manifest_and_photo(self):
         with self.get("/api/photos") as r:
@@ -488,6 +536,14 @@ class CuratedAlbumServerTests(unittest.TestCase):
                 self.assertEqual(seen_headers[0][1].get("Authorization"), "Bearer sk-real-key")
             finally:
                 srv_oa.server_close()
+
+
+def test_player_queue_resume_replay_and_display_resolution():
+    subprocess.run(["node", "tests/player.cjs"], cwd=Path(__file__).parents[1], check=True)
+
+
+def test_service_worker_enforces_cache_limits():
+    subprocess.run(["node", "tests/cache.cjs"], cwd=Path(__file__).parents[1], check=True)
 
 
 if __name__ == "__main__":

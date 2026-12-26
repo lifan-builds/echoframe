@@ -9,7 +9,8 @@ Item {
     property string guideString: ""
 
     property string slidesDirUrl: "file:///media/developer/echoframe/slides/"
-    property string apiUrl: "http://127.0.0.1:18663/api/state"
+    property string apiUrl: "http://127.0.0.1:18663/api/changes"
+    property var pendingRequest: null
 
     property var fallbackSlides: /*__FALLBACK_SLIDES__*/[]
     property var slides: []
@@ -224,9 +225,7 @@ Item {
 
     Timer {
         id: syncTimer
-        interval: 15000
-        repeat: true
-        running: screensaver.playing
+        repeat: false
         onTriggered: pollServerState()
     }
 
@@ -307,9 +306,15 @@ Item {
     }
 
     function applyServerState(st) {
-        if (!st || !st.slides || !st.slides.length) return;
         var prevRev = serverRevision;
-        serverRevision = st.revision || 0;
+        serverRevision = st.revision;
+        if (!st.slides.length) {
+            slides = [];
+            slotA.source = "";
+            slotB.source = "";
+            lastCommandSeq = st.command_seq;
+            return;
+        }
 
         intervalMs = Math.max(5000, (st.interval_sec || 15) * 1000);
         showCaptions = st.show_captions !== false;
@@ -317,16 +322,12 @@ Item {
         remotePaused = Boolean(st.paused);
 
         var curId = (slides.length && slides[currentIndex]) ? slides[currentIndex].id : "";
-        var nextSlides = (prevRev === -1) ? shuffledCopy(st.slides) : st.slides;
+        var nextSlides = st.slides;
 
         var listChanged = (nextSlides.length !== slides.length);
-        if (!listChanged && nextSlides.length > 0 && slides.length > 0) {
-            listChanged = (nextSlides[0].id !== slides[0].id);
+        for (var n = 0; !listChanged && n < slides.length; n++) {
+            listChanged = nextSlides[n].id !== slides[n].id;
         }
-
-        var cmd = st.command || {};
-        var hasNewCmd = cmd.seq && cmd.seq !== lastCommandSeq;
-        if (hasNewCmd) lastCommandSeq = cmd.seq;
 
         if (listChanged || prevRev === -1) {
             slides = nextSlides;
@@ -342,42 +343,45 @@ Item {
             renderCurrent();
         }
 
-        if (hasNewCmd) {
-            if (cmd.action === "next") {
-                advanceSlide(1);
-                slideTimer.restart();
-            } else if (cmd.action === "prev") {
-                advanceSlide(-1);
-                slideTimer.restart();
-            } else if (cmd.action === "goto" && cmd.slide_id) {
+        var commands = st.commands || [];
+        for (var c = 0; c < commands.length; c++) {
+            var cmd = commands[c];
+            if (prevRev === -1 || cmd.seq <= lastCommandSeq) continue;
+            if (cmd.action === "goto") {
                 for (var j = 0; j < slides.length; j++) {
                     if (slides[j].id === cmd.slide_id) {
                         currentIndex = j;
-                        renderCurrent();
-                        slideTimer.restart();
                         break;
                     }
                 }
+            } else {
+                currentIndex = (currentIndex + (cmd.action === "next" ? 1 : -1) + slides.length) % slides.length;
             }
         }
+        if (prevRev !== -1 && lastCommandSeq !== st.command_seq) {
+            renderCurrent();
+            if (!remotePaused) slideTimer.restart();
+        }
+        lastCommandSeq = st.command_seq;
     }
 
     function pollServerState() {
         var cur = (slides.length && slides[currentIndex]) ? slides[currentIndex] : null;
-        var qs = "?role=screensaver";
+        var qs = "?role=screensaver&revision=" + serverRevision + "&after=" + lastCommandSeq;
         if (cur && cur.id) qs += "&slide=" + encodeURIComponent(cur.id);
         if (cur && cur.display_caption) qs += "&caption=" + encodeURIComponent(cur.display_caption);
 
         var xhr = new XMLHttpRequest();
+        pendingRequest = xhr;
         xhr.open("GET", apiUrl + qs, true);
         xhr.onreadystatechange = function () {
-            if (xhr.readyState === XMLHttpRequest.DONE && xhr.status === 200) {
-                try {
-                    var parsed = JSON.parse(xhr.responseText);
-                    if (parsed && parsed.revision !== serverRevision) {
-                        applyServerState(parsed);
-                    }
-                } catch (e) {}
+            if (xhr.readyState !== XMLHttpRequest.DONE || !playing || pendingRequest !== xhr) return;
+            pendingRequest = null;
+            syncTimer.interval = xhr.status === 200 ? 1 : 2000;
+            syncTimer.restart();
+            if (xhr.status === 200) {
+                var parsed = JSON.parse(xhr.responseText);
+                if (parsed.slides) applyServerState(parsed);
             }
         };
         xhr.send();
@@ -397,8 +401,12 @@ Item {
                 renderCurrent();
             }
             pollServerState();
-            slideTimer.restart();
+            if (!remotePaused) slideTimer.restart();
         } else {
+            if (pendingRequest) {
+                pendingRequest.abort();
+                pendingRequest = null;
+            }
             slideTimer.stop();
             syncTimer.stop();
             clockTimer.stop();
